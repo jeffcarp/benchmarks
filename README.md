@@ -13,16 +13,17 @@ Public, multi-backend end-to-end and layer benchmarks for [Keras](https://keras.
 
 ## Quickstart
 
-Install the package in editable mode along with your target Keras backend (for example, `jax`, `tensorflow`, `torch`, or `keras-mlx`):
+Create a virtual environment with [`uv`](https://docs.astral.sh/uv/) and install the package along with your target Keras backend (for example, `jax`, `tensorflow`, `torch`, or `keras-mlx`):
 
 ```bash
-pip install -e ".[dev]"
+uv venv
+uv pip install -e . jax
 ```
 
 Run the MVP inference benchmark in a fresh per-config subprocess:
 
 ```bash
-python -m keras_benchmarks.run \
+uv run --no-sync keras-benchmarks \
   --workload inference \
   --backend jax \
   --model mlp \
@@ -32,21 +33,13 @@ python -m keras_benchmarks.run \
 Or run across multiple backends sequentially (each in its own subprocess):
 
 ```bash
-keras-benchmarks --backend jax,numpy --model mlp
+uv run --no-sync keras-benchmarks --backend jax,numpy --model mlp
 ```
 
-Per-run JSON results are written to `results/<YYYY-MM>/` using the RFC filename format:
+Per-run JSON results are written to `results/<YYYY-MM>/` using the filename format:
 
 ```text
 results/<YYYY-MM>/{workload}-{backend}-{accelerator}-{topology}-{model}-{compile_mode}-{precision}-{run_id}.json
 ```
 
 See [Submitting Benchmark Results](CONTRIBUTING.md#submitting-benchmark-results) for a step-by-step guide on running benchmarks and opening a PR.
-
-## Development
-
-```bash
-ruff check
-ruff format --check
-pytest
-```

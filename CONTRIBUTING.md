@@ -17,18 +17,21 @@ Follow these steps to clone the repository, run a benchmark on your hardware, an
    ```
 
 2. **Set up your Python environment:**
-   Create a virtual environment and install dependencies with [`uv`](https://docs.astral.sh/uv/) (Python 3.11+ required):
+   Create a virtual environment and install the package with [`uv`](https://docs.astral.sh/uv/) (Python 3.11+ required):
 
    ```bash
    uv venv
-   uv pip install -e ".[dev]"
+   uv pip install -e .
    ```
 
-   If your target Keras backend is not included in the `dev` extra (for example, `tensorflow`, `torch`, or `keras-mlx`), install it into the virtual environment as well:
+   Install your target Keras backend into the virtual environment (for example, `jax`, `tensorflow`, `torch`, or `keras-mlx`):
 
    ```bash
-   uv pip install torch
+   uv pip install jax
    ```
+
+   > [!NOTE]
+   > `keras-mlx` currently requires Keras from `master` until Keras 3.16 is released (`uv pip install git+https://github.com/keras-team/keras.git`).
 
 3. **Run the benchmark:**
    Run the benchmark CLI (use `--source community` or `--source partner` as appropriate). Each config runs in a fresh subprocess and writes a single JSON file under `results/<YYYY-MM>/`:
@@ -42,17 +45,11 @@ Follow these steps to clone the repository, run a benchmark on your hardware, an
      --source community
    ```
 
-4. **Verify your results and checks:**
-   Inspect the generated JSON file in `results/<YYYY-MM>/` to confirm hardware metadata and timings look accurate, then run the linter and tests:
-
-   ```bash
-   uv run --no-sync ruff check
-   uv run --no-sync ruff format --check
-   uv run --no-sync pytest
-   ```
+4. **Verify your results:**
+   Inspect the generated JSON file in `results/<YYYY-MM>/` to confirm hardware metadata and timings look accurate.
 
 5. **Commit and open a pull request:**
-   Stage only your newly generated result file (or code changes), commit, push to your fork, and open a PR against `keras-team/benchmarks`:
+   Stage your newly generated result file(s) (check `git status` first if you have extra local test runs), commit, push to your fork, and open a PR against `keras-team/benchmarks`:
 
    ```bash
    git add results/
@@ -61,3 +58,14 @@ Follow these steps to clone the repository, run a benchmark on your hardware, an
    ```
 
    In your PR description, briefly summarize your hardware (`device_name`, OS), backend version, and any relevant environment details.
+
+## Development
+
+If you are submitting code changes (new workloads, harness updates, or tests), install the `dev` extra and run the linter and tests before opening a PR:
+
+```bash
+uv pip install -e ".[dev]"
+uv run --no-sync ruff check
+uv run --no-sync ruff format --check
+uv run --no-sync pytest
+```
