@@ -1,26 +1,9 @@
 import os
 import platform
-import resource
 import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
-
-_BACKEND_DISTRIBUTIONS = {
-    "jax": "jax",
-    "tensorflow": "tensorflow",
-    "torch": "torch",
-    "mlx": "mlx",
-    "openvino": "openvino",
-    "paddle": "paddlepaddle",
-    "numpy": "numpy",
-}
-
-_BACKEND_PLUGINS = {
-    "mlx": "keras-mlx",
-    "openvino": "keras-openvino",
-    "paddle": "keras-paddle",
-}
 
 
 def get_package_version(package_name: str) -> str | None:
@@ -28,18 +11,6 @@ def get_package_version(package_name: str) -> str | None:
         return metadata.version(package_name)
     except metadata.PackageNotFoundError:
         return None
-
-
-def get_backend_version(backend: str) -> str:
-    dist_name = _BACKEND_DISTRIBUTIONS.get(backend, backend)
-    return get_package_version(dist_name) or "unknown"
-
-
-def get_backend_plugin_version(backend: str) -> str | None:
-    plugin_name = _BACKEND_PLUGINS.get(backend)
-    if plugin_name is None:
-        return None
-    return get_package_version(plugin_name)
 
 
 def get_benchmarks_version() -> str:
@@ -53,6 +24,17 @@ def get_benchmarks_version() -> str:
         )
         sha = output.strip()
         if sha:
+            try:
+                dirty_output = subprocess.check_output(
+                    ["git", "status", "--porcelain", "--untracked-files=no"],
+                    cwd=repo_root,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                if dirty_output.strip():
+                    return f"{sha}-dirty"
+            except (OSError, subprocess.SubprocessError):
+                pass
             return sha
     except (OSError, subprocess.SubprocessError):
         pass
@@ -85,6 +67,19 @@ def get_host_os() -> str:
 
 
 def _get_cpu_name() -> str:
+    if platform.system() == "Darwin":
+        try:
+            output = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            brand = output.strip()
+            if brand:
+                return brand
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.exists():
         for line in cpuinfo.read_text(encoding="utf-8").splitlines():
@@ -93,8 +88,70 @@ def _get_cpu_name() -> str:
     return platform.processor() or platform.machine() or "CPU"
 
 
-def get_hardware_metadata(backend: str) -> dict[str, object]:
-    if backend == "jax":
+def get_host_peak_memory_gb() -> float | None:
+    # Lazily import resource because it is unavailable on Windows.
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return round(max_rss / (1024**3), 4)
+    return round((max_rss * 1024) / (1024**3), 4)
+
+
+class BackendAdapter:
+    """Base adapter for backend-specific metadata, sync, and memory."""
+
+    # Canonical Keras backend name (e.g., "jax", "mlx").
+    name: str = ""
+    # Official PyPI package name for the backend framework.
+    distribution_name: str | None = None
+    # PyPI package name for Keras pluggable backends (e.g., "keras-mlx").
+    plugin_name: str | None = None
+
+    def __init__(
+        self,
+        name: str | None = None,
+        distribution_name: str | None = None,
+        plugin_name: str | None = None,
+    ) -> None:
+        if name is not None:
+            self.name = name
+        if distribution_name is not None:
+            self.distribution_name = distribution_name
+        elif self.distribution_name is None and self.name:
+            self.distribution_name = self.name
+        if plugin_name is not None:
+            self.plugin_name = plugin_name
+
+    def get_backend_version(self) -> str:
+        dist_name = self.distribution_name or self.name
+        return get_package_version(dist_name) or "unknown"
+
+    def get_plugin_version(self) -> str | None:
+        if self.plugin_name is None:
+            return None
+        return get_package_version(self.plugin_name)
+
+    def get_hardware_metadata(self) -> dict[str, object] | None:
+        return None
+
+    def sync(self, output: object = None) -> None:
+        return None
+
+    def get_device_peak_memory_gb(self) -> float | None:
+        return None
+
+
+class JaxAdapter(BackendAdapter):
+    """Backend adapter for JAX."""
+
+    name = "jax"
+    distribution_name = "jax"
+
+    def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
             import jax
 
@@ -118,7 +175,85 @@ def get_hardware_metadata(backend: str) -> dict[str, object]:
                     }
         except Exception:
             pass
-    elif backend == "torch":
+        return None
+
+    def sync(self, output: object = None) -> None:
+        import jax
+
+        if output is not None:
+            jax.block_until_ready(output)
+
+    def get_device_peak_memory_gb(self) -> float | None:
+        try:
+            import jax
+
+            stats = jax.devices()[0].memory_stats()
+            if stats and "peak_bytes_in_use" in stats:
+                return round(stats["peak_bytes_in_use"] / (1024**3), 4)
+        except Exception:
+            pass
+        return None
+
+
+class TensorFlowAdapter(BackendAdapter):
+    """Backend adapter for TensorFlow."""
+
+    name = "tensorflow"
+    distribution_name = "tensorflow"
+
+    def get_hardware_metadata(self) -> dict[str, object] | None:
+        try:
+            import tensorflow as tf
+
+            gpus = tf.config.list_physical_devices("GPU")
+            if gpus:
+                device_name = gpus[0].name
+                try:
+                    details = tf.config.experimental.get_device_details(gpus[0])
+                    if isinstance(details, dict):
+                        device_name = details.get("device_name") or device_name
+                except Exception:
+                    pass
+                return {
+                    "accelerator": "GPU",
+                    "device_name": str(device_name),
+                    "num_chips": len(gpus),
+                    "topology": f"{len(gpus)}x1",
+                }
+        except Exception:
+            pass
+        return None
+
+    def sync(self, output: object = None) -> None:
+        if output is not None:
+            import tensorflow as tf
+
+            tf.nest.map_structure(
+                lambda x: x.numpy() if hasattr(x, "numpy") else x,
+                output,
+            )
+
+    def get_device_peak_memory_gb(self) -> float | None:
+        try:
+            import tensorflow as tf
+
+            if tf.config.list_physical_devices("GPU"):
+                info = tf.config.experimental.get_memory_info("GPU:0")
+                peak = info.get("peak") if isinstance(info, dict) else None
+                if peak is not None:
+                    return round(peak / (1024**3), 4)
+        except Exception:
+            pass
+        return None
+
+
+class TorchAdapter(BackendAdapter):
+    """Backend adapter for PyTorch."""
+
+    name = "torch"
+    distribution_name = "torch"
+
+    def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
             import torch
 
@@ -133,33 +268,148 @@ def get_hardware_metadata(backend: str) -> dict[str, object]:
             if hasattr(torch, "mps") and torch.mps.is_available():
                 return {
                     "accelerator": "Apple Silicon",
-                    "device_name": platform.machine(),
+                    "device_name": _get_cpu_name(),
                     "num_chips": 1,
                     "topology": "1x1",
                 }
         except Exception:
             pass
-    elif backend == "tensorflow":
-        try:
-            import tensorflow as tf
+        return None
 
-            gpus = tf.config.list_physical_devices("GPU")
-            if gpus:
-                return {
-                    "accelerator": "GPU",
-                    "device_name": gpus[0].name,
-                    "num_chips": len(gpus),
-                    "topology": f"{len(gpus)}x1",
-                }
+    def sync(self, output: object = None) -> None:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elif hasattr(torch, "mps") and torch.mps.is_available():
+            torch.mps.synchronize()
+
+    def get_device_peak_memory_gb(self) -> float | None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                peak_bytes = torch.cuda.max_memory_allocated()
+                return round(peak_bytes / (1024**3), 4)
         except Exception:
             pass
-    elif backend == "mlx":
-        return {
-            "accelerator": "Apple Silicon",
-            "device_name": platform.machine(),
-            "num_chips": 1,
-            "topology": "1x1",
-        }
+        return None
+
+
+class MlxAdapter(BackendAdapter):
+    """Backend adapter for MLX."""
+
+    name = "mlx"
+    distribution_name = "mlx"
+    plugin_name = "keras-mlx"
+
+    @staticmethod
+    def _is_gpu_device(mx: object) -> bool:
+        gpu_type = getattr(
+            mx,
+            "gpu",
+            getattr(getattr(mx, "DeviceType", None), "gpu", None),
+        )
+        default_device = mx.default_device()
+        return gpu_type is not None and default_device.type == gpu_type
+
+    def get_hardware_metadata(self) -> dict[str, object] | None:
+        try:
+            import mlx.core as mx
+
+            if not self._is_gpu_device(mx):
+                return None
+
+            if platform.system() == "Darwin":
+                return {
+                    "accelerator": "Apple Silicon",
+                    "device_name": _get_cpu_name(),
+                    "num_chips": 1,
+                    "topology": "1x1",
+                }
+
+            device_name = "GPU"
+            if hasattr(mx, "device_info"):
+                info = mx.device_info()
+                if isinstance(info, dict):
+                    device_name = str(
+                        info.get("device_name")
+                        or info.get("architecture")
+                        or "GPU"
+                    )
+            return {
+                "accelerator": "GPU",
+                "device_name": device_name,
+                "num_chips": 1,
+                "topology": "1x1",
+            }
+        except Exception:
+            return None
+
+    def sync(self, output: object = None) -> None:
+        import mlx.core as mx
+
+        if output is not None:
+            mx.eval(output)
+        else:
+            mx.synchronize()
+
+    def get_device_peak_memory_gb(self) -> float | None:
+        try:
+            import mlx.core as mx
+
+            if not self._is_gpu_device(mx):
+                return None
+            if hasattr(mx, "get_peak_memory"):
+                return round(mx.get_peak_memory() / (1024**3), 4)
+            if hasattr(mx, "metal") and hasattr(mx.metal, "get_peak_memory"):
+                return round(mx.metal.get_peak_memory() / (1024**3), 4)
+        except Exception:
+            pass
+        return None
+
+
+_BACKEND_ADAPTERS: dict[str, BackendAdapter] = {}
+
+
+def register_backend_adapter(adapter: BackendAdapter) -> None:
+    if not adapter.name:
+        raise ValueError("BackendAdapter.name must be non-empty.")
+    _BACKEND_ADAPTERS[adapter.name] = adapter
+
+
+def get_backend_adapter(backend: str) -> BackendAdapter:
+    return _BACKEND_ADAPTERS.get(backend) or BackendAdapter(name=backend)
+
+
+for _adapter in (
+    JaxAdapter(),
+    TensorFlowAdapter(),
+    TorchAdapter(),
+    MlxAdapter(),
+    BackendAdapter(name="openvino", plugin_name="keras-openvino"),
+    BackendAdapter(
+        name="paddle",
+        distribution_name="paddlepaddle",
+        plugin_name="keras-paddle",
+    ),
+    BackendAdapter(name="numpy"),
+):
+    register_backend_adapter(_adapter)
+
+
+def get_backend_version(backend: str) -> str:
+    return get_backend_adapter(backend).get_backend_version()
+
+
+def get_backend_plugin_version(backend: str) -> str | None:
+    return get_backend_adapter(backend).get_plugin_version()
+
+
+def get_hardware_metadata(backend: str) -> dict[str, object]:
+    metadata_dict = get_backend_adapter(backend).get_hardware_metadata()
+    if metadata_dict is not None:
+        return metadata_dict
 
     return {
         "accelerator": "CPU",
@@ -170,68 +420,8 @@ def get_hardware_metadata(backend: str) -> dict[str, object]:
 
 
 def sync_backend(backend: str, output: object = None) -> None:
-    if backend == "jax":
-        import jax
-
-        if output is not None:
-            jax.block_until_ready(output)
-    elif backend == "torch":
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        elif hasattr(torch, "mps") and torch.mps.is_available():
-            torch.mps.synchronize()
-    elif backend == "mlx":
-        import mlx.core as mx
-
-        if output is not None:
-            mx.eval(output)
-        else:
-            mx.synchronize()
-    elif backend == "tensorflow":
-        import tensorflow as tf
-
-        if hasattr(tf.experimental, "async_wait"):
-            tf.experimental.async_wait()
-        elif output is not None:
-            tf.nest.map_structure(
-                lambda x: x.numpy() if hasattr(x, "numpy") else x,
-                output,
-            )
+    get_backend_adapter(backend).sync(output)
 
 
-def get_device_peak_memory_gb(backend: str) -> float:
-    if backend == "jax":
-        try:
-            import jax
-
-            stats = jax.devices()[0].memory_stats()
-            if stats and "peak_bytes_in_use" in stats:
-                return round(stats["peak_bytes_in_use"] / (1024**3), 4)
-        except Exception:
-            pass
-    elif backend == "torch":
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                peak_bytes = torch.cuda.max_memory_allocated()
-                return round(peak_bytes / (1024**3), 4)
-        except Exception:
-            pass
-    elif backend == "mlx":
-        try:
-            import mlx.core as mx
-
-            if hasattr(mx, "get_peak_memory"):
-                return round(mx.get_peak_memory() / (1024**3), 4)
-            if hasattr(mx, "metal") and hasattr(mx.metal, "get_peak_memory"):
-                return round(mx.metal.get_peak_memory() / (1024**3), 4)
-        except Exception:
-            pass
-
-    max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if sys.platform == "darwin":
-        return round(max_rss / (1024**3), 4)
-    return round((max_rss * 1024) / (1024**3), 4)
+def get_device_peak_memory_gb(backend: str) -> float | None:
+    return get_backend_adapter(backend).get_device_peak_memory_gb()

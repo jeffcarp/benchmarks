@@ -35,6 +35,7 @@ def _make_sample_result(**overrides: object) -> BenchmarkResult:
         "ms_per_step_runs": [1.3, 1.25, 1.2, 1.25, 1.28],
         "compile_time_s": 0.45,
         "device_peak_memory_gb": 0.25,
+        "host_peak_memory_gb": 0.65,
         "source": "internal",
     }
     fields.update(overrides)
@@ -73,9 +74,15 @@ def test_schema_and_python_version_in_output() -> None:
 
 
 def test_to_dict_omits_none_optional_fields() -> None:
-    result = _make_sample_result(compile_time_s=None)
+    result = _make_sample_result(
+        compile_time_s=None,
+        device_peak_memory_gb=None,
+        host_peak_memory_gb=None,
+    )
     payload = result.to_dict()
     assert "compile_time_s" not in payload
+    assert "device_peak_memory_gb" not in payload
+    assert "host_peak_memory_gb" not in payload
     assert "ttft_ms" not in payload
     assert "keras_hub_version" not in payload
     assert payload["run_id"] == "abc12345"
@@ -104,3 +111,5 @@ def test_write_result_creates_month_subdir(tmp_path) -> None:
     loaded = json.loads(path.read_text(encoding="utf-8"))
     assert loaded["ms_per_step"] == 1.25
     assert loaded["ms_per_step_runs"] == [1.3, 1.25, 1.2, 1.25, 1.28]
+    assert loaded["host_peak_memory_gb"] == 0.65
+    assert result.to_dict()["host_peak_memory_gb"] == 0.65

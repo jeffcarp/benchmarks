@@ -40,9 +40,10 @@ class BenchmarkResult:
     num_repeats: int
     ms_per_step: float
     ms_per_step_runs: list[float]
-    device_peak_memory_gb: float
     source: str
     compile_time_s: float | None = None
+    device_peak_memory_gb: float | None = None
+    host_peak_memory_gb: float | None = None
     keras_hub_version: str | None = None
     backend_plugin_version: str | None = None
     preset: str | None = None
