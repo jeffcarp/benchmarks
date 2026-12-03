@@ -6,19 +6,23 @@ from datetime import datetime
 from datetime import timezone
 from pathlib import Path
 
+SCHEMA_VERSION = 1
+
 
 def _sanitize_token(value: str) -> str:
-    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
+    sanitized = re.sub(r"[^A-Za-z0-9._]+", "_", value.strip())
     return sanitized.strip("_") or "unknown"
 
 
-@dataclass
+@dataclass(kw_only=True)
 class BenchmarkResult:
+    schema_version: int = SCHEMA_VERSION
     run_id: str
     date: str
     workload: str
     keras_version: str
     benchmarks_version: str
+    python_version: str
     backend: str
     backend_version: str
     compile_mode: str
@@ -36,9 +40,9 @@ class BenchmarkResult:
     num_repeats: int
     ms_per_step: float
     ms_per_step_runs: list[float]
-    compile_time_s: float
     device_peak_memory_gb: float
     source: str
+    compile_time_s: float | None = None
     keras_hub_version: str | None = None
     backend_plugin_version: str | None = None
     preset: str | None = None
@@ -51,7 +55,7 @@ class BenchmarkResult:
         return {k: v for k, v in asdict(self).items() if v is not None}
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2) + "\n"
+        return json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n"
 
 
 def format_result_filename(result: BenchmarkResult) -> str:

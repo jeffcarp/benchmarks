@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keras-benchmarks"
-version = "0.0.1"
+dynamic = ["version"]
 authors = [
     {name = "Keras team", email = "keras-users@googlegroups.com"},
 ]
@@ -38,6 +38,9 @@ dev = [
 Homepage = "https://keras.io/"
 Repository = "https://github.com/keras-team/benchmarks"
 Issues = "https://github.com/keras-team/benchmarks/issues"
+
+[tool.setuptools.dynamic]
+version = {attr = "keras_benchmarks.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["keras_benchmarks*"]
