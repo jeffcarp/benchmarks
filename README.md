@@ -13,7 +13,7 @@ Public, multi-backend end-to-end and layer benchmarks for [Keras](https://keras.
 
 ## Quickstart
 
-Install the package in editable mode along with your target Keras backend (for example, `jax`, `tensorflow`, `torch`, or `mlx`):
+Install the package in editable mode along with your target Keras backend (for example, `jax`, `tensorflow`, `torch`, or `keras-mlx`):
 
 ```bash
 pip install -e ".[dev]"
