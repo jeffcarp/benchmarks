@@ -1,13 +1,134 @@
+import sys
+import time
+import types
+
 import pytest
 
-import keras_benchmarks.workloads.inference as inference
+from keras_benchmarks import backend_utils
+from keras_benchmarks.workloads import inference
 
 
 def test_make_inference_step_rejects_invalid_compile_mode() -> None:
     with pytest.raises(ValueError, match="Unsupported compile_mode"):
-        inference.make_inference_step(object(), "jax", "invalid")
+        backend_utils.make_inference_step(object(), "jax", "invalid")
 
 
 def test_make_inference_step_rejects_compiled_numpy() -> None:
     with pytest.raises(ValueError, match="not supported"):
-        inference.make_inference_step(object(), "numpy", "compiled")
+        backend_utils.make_inference_step(object(), "numpy", "compiled")
+
+
+def test_run_inference_rejects_invalid_steps_per_repeat() -> None:
+    with pytest.raises(ValueError, match="steps_per_repeat"):
+        inference.run_inference(steps_per_repeat=0)
+
+
+def test_run_inference_averages_multiple_steps_per_repeat(monkeypatch) -> None:
+    step_calls = 0
+    clock = 100.0
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.__version__ = "3.0.0"
+    fake_keras.config = types.SimpleNamespace(
+        backend=lambda: "numpy",
+        set_dtype_policy=lambda _policy: None,
+        dtype_policy=lambda: types.SimpleNamespace(compute_dtype="float32"),
+    )
+    fake_keras.random = types.SimpleNamespace(
+        normal=lambda shape, dtype="float32": ("x", shape, dtype)
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+    monkeypatch.setattr(
+        inference,
+        "build_model",
+        lambda _name: (object(), (4,), "forward_pass"),
+    )
+
+    def fake_step(_x: object) -> str:
+        nonlocal step_calls, clock
+        step_calls += 1
+        clock += 0.002
+        return "out"
+
+    monkeypatch.setattr(
+        backend_utils,
+        "make_inference_step",
+        lambda _model, _backend, _mode: fake_step,
+    )
+    monkeypatch.setattr(backend_utils, "sync_backend", lambda *_args: None)
+    monkeypatch.setattr(
+        backend_utils,
+        "get_hardware_metadata",
+        lambda _backend: {
+            "accelerator": "CPU",
+            "device_name": "CPU",
+            "num_chips": 1,
+            "topology": "1x1",
+        },
+    )
+    monkeypatch.setattr(
+        backend_utils, "get_device_peak_memory_gb", lambda _backend: None
+    )
+    monkeypatch.setattr(backend_utils, "get_host_peak_memory_gb", lambda: 0.5)
+    monkeypatch.setattr(time, "perf_counter", lambda: clock)
+
+    result = inference.run_inference(
+        model_name="mlp",
+        compile_mode="eager",
+        batch_size=2,
+        num_warmup_runs=1,
+        num_repeats=2,
+        steps_per_repeat=4,
+    )
+    assert step_calls == 9
+    assert result.num_warmup_runs == 1
+    assert result.num_repeats == 2
+    assert len(result.ms_per_step_runs) == 2
+    assert result.ms_per_step_runs == [2.0, 2.0]
+    assert result.ms_per_step == 2.0
+
+
+def test_run_inference_default_compile_mode_resolves_per_backend(
+    monkeypatch,
+) -> None:
+    fake_keras = types.ModuleType("keras")
+    fake_keras.__version__ = "3.0.0"
+    fake_keras.config = types.SimpleNamespace(
+        backend=lambda: "numpy",
+        set_dtype_policy=lambda _policy: None,
+        dtype_policy=lambda: types.SimpleNamespace(compute_dtype="float32"),
+    )
+    fake_keras.random = types.SimpleNamespace(
+        normal=lambda shape, dtype="float32": ("x", shape, dtype)
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+    monkeypatch.setattr(
+        inference,
+        "build_model",
+        lambda _name: (lambda x, training=False: x, (4,), "forward_pass"),
+    )
+    monkeypatch.setattr(backend_utils, "sync_backend", lambda *_args: None)
+    monkeypatch.setattr(
+        backend_utils,
+        "get_hardware_metadata",
+        lambda _backend: {
+            "accelerator": "CPU",
+            "device_name": "CPU",
+            "num_chips": 1,
+            "topology": "1x1",
+        },
+    )
+    monkeypatch.setattr(
+        backend_utils, "get_device_peak_memory_gb", lambda _backend: None
+    )
+    monkeypatch.setattr(backend_utils, "get_host_peak_memory_gb", lambda: 0.5)
+
+    result = inference.run_inference(
+        model_name="mlp",
+        batch_size=2,
+        num_warmup_runs=1,
+        num_repeats=1,
+        steps_per_repeat=1,
+    )
+    assert result.compile_mode == "eager"
+    assert result.compile_time_s is None

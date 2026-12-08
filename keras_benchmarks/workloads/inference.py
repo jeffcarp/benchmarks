@@ -1,84 +1,21 @@
 from __future__ import annotations
 
 import argparse
+import platform
 import statistics
 import time
 import uuid
-from collections.abc import Callable
 from datetime import datetime
 from datetime import timezone
 from typing import TYPE_CHECKING
 
-from keras_benchmarks.backend_utils import get_backend_plugin_version
-from keras_benchmarks.backend_utils import get_backend_version
-from keras_benchmarks.backend_utils import get_benchmarks_version
-from keras_benchmarks.backend_utils import get_device_peak_memory_gb
-from keras_benchmarks.backend_utils import get_hardware_metadata
-from keras_benchmarks.backend_utils import get_host_os
-from keras_benchmarks.backend_utils import get_host_ram_gb
-from keras_benchmarks.backend_utils import get_package_version
-from keras_benchmarks.backend_utils import sync_backend
-from keras_benchmarks.results import BenchmarkResult
-from keras_benchmarks.results import write_result
+from keras_benchmarks import backend_utils
+from keras_benchmarks import results
 
 if TYPE_CHECKING:
     import keras
 
 SUPPORTED_MODELS = ("mlp", "resnet50")
-
-
-def make_inference_step(
-    model: object,
-    backend: str,
-    compile_mode: str,
-) -> Callable[[object], object]:
-    if compile_mode not in ("eager", "compiled"):
-        raise ValueError(
-            f"Unsupported compile_mode '{compile_mode}'. "
-            "Expected 'eager' or 'compiled'."
-        )
-
-    if compile_mode == "eager":
-        if backend == "torch":
-            import torch
-
-            def _torch_eager(x: object) -> object:
-                with torch.no_grad():
-                    return model(x, training=False)
-
-            return _torch_eager
-
-        return lambda x: model(x, training=False)
-
-    if backend == "jax":
-        import jax
-
-        return jax.jit(lambda x: model(x, training=False))
-    if backend == "tensorflow":
-        import tensorflow as tf
-
-        return tf.function(
-            lambda x: model(x, training=False),
-            jit_compile=True,
-        )
-    if backend == "torch":
-        import torch
-
-        compiled_model = torch.compile(model)
-
-        def _torch_compiled(x: object) -> object:
-            with torch.no_grad():
-                return compiled_model(x, training=False)
-
-        return _torch_compiled
-    if backend == "mlx":
-        import mlx.core as mx
-
-        return mx.compile(lambda x: model(x, training=False))
-
-    raise ValueError(
-        f"compile_mode='compiled' is not supported for backend '{backend}'."
-    )
 
 
 def build_model(model_name: str) -> tuple[keras.Model, tuple[int, ...], str]:
@@ -112,70 +49,84 @@ def build_model(model_name: str) -> tuple[keras.Model, tuple[int, ...], str]:
 
 def run_inference(
     model_name: str = "mlp",
-    compile_mode: str = "compiled",
+    compile_mode: str | None = None,
     precision: str = "float32",
     batch_size: int = 32,
     num_warmup_runs: int = 1,
     num_repeats: int = 5,
+    steps_per_repeat: int = 10,
     source: str = "internal",
-) -> BenchmarkResult:
+) -> results.BenchmarkResult:
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1.")
     if num_warmup_runs < 1:
         raise ValueError("num_warmup_runs must be >= 1.")
     if num_repeats < 1:
         raise ValueError("num_repeats must be >= 1.")
+    if steps_per_repeat < 1:
+        raise ValueError("steps_per_repeat must be >= 1.")
 
     import keras
 
-    backend = keras.backend.backend()
-    keras.mixed_precision.set_global_policy(precision)
-    input_dtype = keras.mixed_precision.global_policy().compute_dtype
+    backend = keras.config.backend()
+    if compile_mode is None:
+        compile_mode = (
+            "compiled" if backend_utils.supports_compile(backend) else "eager"
+        )
+    keras.config.set_dtype_policy(precision)
+    input_dtype = keras.config.dtype_policy().compute_dtype
 
     model, input_shape, task = build_model(model_name)
     x = keras.random.normal((batch_size, *input_shape), dtype=input_dtype)
-    sync_backend(backend, x)
+    backend_utils.sync_backend(backend, x)
 
-    step_fn = make_inference_step(model, backend, compile_mode)
+    step_fn = backend_utils.make_inference_step(model, backend, compile_mode)
 
-    compile_start = time.perf_counter()
-    first_out = step_fn(x)
-    sync_backend(backend, first_out)
-    compile_time_s = round(time.perf_counter() - compile_start, 6)
+    compile_time_s: float | None = None
+    if compile_mode == "compiled":
+        compile_start = time.perf_counter()
+        first_out = step_fn(x)
+        backend_utils.sync_backend(backend, first_out)
+        compile_time_s = round(time.perf_counter() - compile_start, 6)
 
     for _ in range(num_warmup_runs):
         out = step_fn(x)
-        sync_backend(backend, out)
+        backend_utils.sync_backend(backend, out)
 
     ms_per_step_runs: list[float] = []
     for _ in range(num_repeats):
-        sync_backend(backend)
+        backend_utils.sync_backend(backend)
         step_start = time.perf_counter()
-        out = step_fn(x)
-        sync_backend(backend, out)
+        out = None
+        for _ in range(steps_per_repeat):
+            out = step_fn(x)
+        backend_utils.sync_backend(backend, out)
         elapsed_ms = (time.perf_counter() - step_start) * 1000.0
-        ms_per_step_runs.append(round(elapsed_ms, 4))
+        ms_per_step_runs.append(round(elapsed_ms / steps_per_repeat, 4))
 
     ms_per_step = round(statistics.median(ms_per_step_runs), 4)
-    hw = get_hardware_metadata(backend)
+    hw = backend_utils.get_hardware_metadata(backend)
 
-    return BenchmarkResult(
+    return results.BenchmarkResult(
         run_id=uuid.uuid4().hex[:8],
         date=datetime.now(timezone.utc).isoformat(),
         workload="inference",
         keras_version=keras.__version__,
-        keras_hub_version=get_package_version("keras-hub"),
-        benchmarks_version=get_benchmarks_version(),
+        keras_hub_version=backend_utils.get_package_version("keras-hub"),
+        benchmarks_version=backend_utils.get_benchmarks_version(),
+        python_version=platform.python_version(),
         backend=backend,
-        backend_plugin_version=get_backend_plugin_version(backend),
-        backend_version=get_backend_version(backend),
+        backend_plugin_version=backend_utils.get_backend_plugin_version(
+            backend
+        ),
+        backend_version=backend_utils.get_backend_version(backend),
         compile_mode=compile_mode,
         accelerator=str(hw["accelerator"]),
         device_name=str(hw["device_name"]),
         num_chips=int(hw["num_chips"]),
         topology=str(hw["topology"]),
-        host_ram_gb=get_host_ram_gb(),
-        host_os=get_host_os(),
+        host_ram_gb=backend_utils.get_host_ram_gb(),
+        host_os=backend_utils.get_host_os(),
         model=model_name,
         task=task,
         precision=precision,
@@ -185,15 +136,13 @@ def run_inference(
         ms_per_step=ms_per_step,
         ms_per_step_runs=ms_per_step_runs,
         compile_time_s=compile_time_s,
-        device_peak_memory_gb=get_device_peak_memory_gb(backend),
+        device_peak_memory_gb=backend_utils.get_device_peak_memory_gb(backend),
+        host_peak_memory_gb=backend_utils.get_host_peak_memory_gb(),
         source=source,
     )
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Run the Keras inference benchmark workload."
-    )
+def add_inference_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default="mlp",
@@ -202,9 +151,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--compile-mode",
-        default="compiled",
+        default=None,
         choices=("eager", "compiled"),
-        help="Execution mode (default: compiled).",
+        help=(
+            "Execution mode (default: compiled if supported by the backend, "
+            "else eager)."
+        ),
     )
     parser.add_argument(
         "--precision",
@@ -230,6 +182,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Number of timed repeats (default: 5).",
     )
     parser.add_argument(
+        "--steps-per-repeat",
+        type=int,
+        default=10,
+        help="Number of timed steps per repeat (default: 10).",
+    )
+    parser.add_argument(
         "--source",
         default="internal",
         choices=("internal", "partner", "community"),
@@ -240,6 +198,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="results",
         help="Directory to write per-run JSON files (default: results).",
     )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run the Keras inference benchmark workload."
+    )
+    add_inference_args(parser)
     return parser
 
 
@@ -253,9 +218,10 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         num_warmup_runs=args.num_warmup_runs,
         num_repeats=args.num_repeats,
+        steps_per_repeat=args.steps_per_repeat,
         source=args.source,
     )
-    output_path = write_result(result, results_dir=args.results_dir)
+    output_path = results.write_result(result, results_dir=args.results_dir)
     print(f"Wrote benchmark result to {output_path}")
     print(result.to_json(), end="")
     return 0

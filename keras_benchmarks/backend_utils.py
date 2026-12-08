@@ -2,6 +2,7 @@ import os
 import platform
 import subprocess
 import sys
+from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
 
@@ -110,6 +111,8 @@ class BackendAdapter:
     distribution_name: str | None = None
     # PyPI package name for Keras pluggable backends (e.g., "keras-mlx").
     plugin_name: str | None = None
+    # Whether the backend supports compiled execution mode.
+    supports_compile: bool = False
 
     def __init__(
         self,
@@ -144,12 +147,38 @@ class BackendAdapter:
     def get_device_peak_memory_gb(self) -> float | None:
         return None
 
+    def make_eager_inference_step(
+        self, model: object
+    ) -> Callable[[object], object]:
+        return lambda x: model(x, training=False)
+
+    def make_compiled_inference_step(
+        self, model: object
+    ) -> Callable[[object], object]:
+        raise ValueError(
+            f"compile_mode='compiled' is not supported for backend "
+            f"'{self.name}'."
+        )
+
+    def make_inference_step(
+        self, model: object, compile_mode: str
+    ) -> Callable[[object], object]:
+        if compile_mode not in ("eager", "compiled"):
+            raise ValueError(
+                f"Unsupported compile_mode '{compile_mode}'. "
+                "Expected 'eager' or 'compiled'."
+            )
+        if compile_mode == "eager":
+            return self.make_eager_inference_step(model)
+        return self.make_compiled_inference_step(model)
+
 
 class JaxAdapter(BackendAdapter):
     """Backend adapter for JAX."""
 
     name = "jax"
     distribution_name = "jax"
+    supports_compile = True
 
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
@@ -194,12 +223,33 @@ class JaxAdapter(BackendAdapter):
             pass
         return None
 
+    def make_compiled_inference_step(
+        self, model: object
+    ) -> Callable[[object], object]:
+        import jax
+
+        trainable_vars = [v.value for v in model.trainable_variables]
+        non_trainable_vars = [v.value for v in model.non_trainable_variables]
+
+        @jax.jit
+        def _jax_step(trainable_vars, non_trainable_vars, x):
+            y, _ = model.stateless_call(
+                trainable_vars,
+                non_trainable_vars,
+                x,
+                training=False,
+            )
+            return y
+
+        return lambda x: _jax_step(trainable_vars, non_trainable_vars, x)
+
 
 class TensorFlowAdapter(BackendAdapter):
     """Backend adapter for TensorFlow."""
 
     name = "tensorflow"
     distribution_name = "tensorflow"
+    supports_compile = True
 
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
@@ -246,12 +296,23 @@ class TensorFlowAdapter(BackendAdapter):
             pass
         return None
 
+    def make_compiled_inference_step(
+        self, model: object
+    ) -> Callable[[object], object]:
+        import tensorflow as tf
+
+        return tf.function(
+            lambda x: model(x, training=False),
+            jit_compile=False,
+        )
+
 
 class TorchAdapter(BackendAdapter):
     """Backend adapter for PyTorch."""
 
     name = "torch"
     distribution_name = "torch"
+    supports_compile = True
 
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
@@ -295,6 +356,30 @@ class TorchAdapter(BackendAdapter):
             pass
         return None
 
+    def make_eager_inference_step(
+        self, model: object
+    ) -> Callable[[object], object]:
+        import torch
+
+        def _torch_eager(x: object) -> object:
+            with torch.no_grad():
+                return model(x, training=False)
+
+        return _torch_eager
+
+    def make_compiled_inference_step(
+        self, model: object
+    ) -> Callable[[object], object]:
+        import torch
+
+        compiled_model = torch.compile(model)
+
+        def _torch_compiled(x: object) -> object:
+            with torch.no_grad():
+                return compiled_model(x, training=False)
+
+        return _torch_compiled
+
 
 class MlxAdapter(BackendAdapter):
     """Backend adapter for MLX."""
@@ -302,6 +387,7 @@ class MlxAdapter(BackendAdapter):
     name = "mlx"
     distribution_name = "mlx"
     plugin_name = "keras-mlx"
+    supports_compile = True
 
     @staticmethod
     def _is_gpu_device(mx: object) -> bool:
@@ -368,6 +454,13 @@ class MlxAdapter(BackendAdapter):
             pass
         return None
 
+    def make_compiled_inference_step(
+        self, model: object
+    ) -> Callable[[object], object]:
+        import mlx.core as mx
+
+        return mx.compile(lambda x: model(x, training=False))
+
 
 _BACKEND_ADAPTERS: dict[str, BackendAdapter] = {}
 
@@ -425,3 +518,15 @@ def sync_backend(backend: str, output: object = None) -> None:
 
 def get_device_peak_memory_gb(backend: str) -> float | None:
     return get_backend_adapter(backend).get_device_peak_memory_gb()
+
+
+def supports_compile(backend: str) -> bool:
+    return get_backend_adapter(backend).supports_compile
+
+
+def make_inference_step(
+    model: object,
+    backend: str,
+    compile_mode: str,
+) -> Callable[[object], object]:
+    return get_backend_adapter(backend).make_inference_step(model, compile_mode)
