@@ -158,6 +158,24 @@ def test_run_continues_after_backend_failure(monkeypatch) -> None:
     assert exit_code == 1
 
 
+def test_run_rejects_unknown_backend_before_running_any(
+    monkeypatch, capsys
+) -> None:
+    attempted: list[str] = []
+    monkeypatch.setattr(
+        run,
+        "run_benchmark_subprocess",
+        lambda *, backend, **_kwargs: attempted.append(backend),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run.main(["--backend", "jax,jxa,numpy"])
+    assert exc_info.value.code == 2
+    assert attempted == []
+    stderr = capsys.readouterr().err
+    assert "'jxa'" in stderr
+    assert ", ".join(run.SUPPORTED_BACKENDS) in stderr
+
+
 @pytest.mark.parametrize(
     ("steps_per_repeat", "expected"),
     [(None, None), (7, ["--steps-per-repeat", "7"])],

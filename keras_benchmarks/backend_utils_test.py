@@ -5,6 +5,7 @@ import types
 
 import pytest
 
+import keras_benchmarks
 import keras_benchmarks.backend_utils as backend_utils
 
 
@@ -73,12 +74,21 @@ def test_host_peak_memory_positive() -> None:
     assert host_gb > 0.0
 
 
-def test_benchmarks_version_clean_and_dirty(monkeypatch) -> None:
+def _write_pyproject(root, name: str) -> None:
+    (root / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\n', encoding="utf-8"
+    )
+
+
+def test_benchmarks_version_clean_and_dirty(monkeypatch, tmp_path) -> None:
+    _write_pyproject(tmp_path, "keras-benchmarks")
     calls: list[list[str]] = []
     status_output = ""
 
     def fake_check_output(cmd, **_kwargs):
         calls.append(list(cmd))
+        if cmd[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return f"{tmp_path}\n"
         if cmd[:2] == ["git", "rev-parse"]:
             return "abc1234\n"
         if cmd[:2] == ["git", "status"]:
@@ -86,6 +96,8 @@ def test_benchmarks_version_clean_and_dirty(monkeypatch) -> None:
         raise AssertionError(f"Unexpected command: {cmd}")
 
     monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    source = tmp_path / "keras_benchmarks" / "backend_utils.py"
+    monkeypatch.setattr(backend_utils, "__file__", str(source))
     assert backend_utils.get_benchmarks_version() == "abc1234"
     assert [
         "git",
@@ -103,6 +115,54 @@ def test_benchmarks_version_clean_and_dirty(monkeypatch) -> None:
         "--porcelain",
         "--untracked-files=no",
     ] in calls
+
+
+@pytest.mark.parametrize("pyproject_name", ["other-project", None])
+def test_benchmarks_version_ignores_git_of_another_project(
+    monkeypatch, tmp_path, pyproject_name
+) -> None:
+    if pyproject_name is not None:
+        _write_pyproject(tmp_path, pyproject_name)
+
+    def fake_check_output(cmd, **_kwargs):
+        if cmd[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return f"{tmp_path}\n"
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(backend_utils, "get_package_version", lambda _: "1.2.3")
+    assert backend_utils.get_benchmarks_version() == "1.2.3"
+    monkeypatch.setattr(backend_utils, "get_package_version", lambda _: None)
+    assert (
+        backend_utils.get_benchmarks_version() == keras_benchmarks.__version__
+    )
+
+
+def test_benchmarks_version_ignores_git_for_an_installed_copy(
+    monkeypatch, tmp_path
+) -> None:
+    _write_pyproject(tmp_path, "keras-benchmarks")
+    # A wheel in a virtualenv inside a checkout of this project.
+    installed = tmp_path / ".venv" / "keras_benchmarks" / "backend_utils.py"
+
+    def fake_check_output(cmd, **_kwargs):
+        if cmd[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return f"{tmp_path}\n"
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(backend_utils, "__file__", str(installed))
+    monkeypatch.setattr(backend_utils, "get_package_version", lambda _: "1.2.3")
+    assert backend_utils.get_benchmarks_version() == "1.2.3"
+
+
+def test_benchmarks_version_without_git(monkeypatch) -> None:
+    def no_git(*_args, **_kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(subprocess, "check_output", no_git)
+    monkeypatch.setattr(backend_utils, "get_package_version", lambda _: "1.2.3")
+    assert backend_utils.get_benchmarks_version() == "1.2.3"
 
 
 def test_macos_chip_name_via_sysctl(monkeypatch) -> None:
@@ -211,6 +271,8 @@ def test_torch_forced_cuda_index_uses_that_gpu(monkeypatch) -> None:
     hw = backend_utils.get_hardware_metadata("torch")
     assert hw["accelerator"] == "GPU"
     assert hw["device_name"] == "GPU 1"
+    # The fake box has two GPUs but the run uses one.
+    assert (hw["num_chips"], hw["topology"]) == (1, "1x1")
     backend_utils.sync_backend("torch")
     assert backend_utils.get_device_peak_memory_gb("torch") == 1.0
     assert [(name, d.type, d.index) for name, d in calls] == [
@@ -283,6 +345,65 @@ def test_tensorflow_gpu_hardware_metadata_and_fallback(monkeypatch) -> None:
         backend_utils.get_hardware_metadata("tensorflow")["device_name"]
         == "/physical_device:GPU:0"
     )
+
+
+def test_tensorflow_hardware_metadata_counts_the_device_in_use(
+    monkeypatch,
+) -> None:
+    gpus = [
+        types.SimpleNamespace(name=f"/physical_device:GPU:{i}") for i in (0, 1)
+    ]
+    fake_tf = types.ModuleType("tensorflow")
+    fake_tf.config = types.SimpleNamespace(
+        list_physical_devices=lambda kind: gpus if kind == "GPU" else [],
+        experimental=types.SimpleNamespace(
+            get_device_details=lambda _dev: {"device_name": "Fake GPU"}
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+
+    hw = backend_utils.get_hardware_metadata("tensorflow")
+    assert (hw["num_chips"], hw["topology"]) == (1, "1x1")
+
+
+def test_jax_hardware_metadata_counts_the_device_in_use(monkeypatch) -> None:
+    devices = [
+        types.SimpleNamespace(platform="gpu", device_kind="Fake GPU")
+        for _ in range(4)
+    ]
+    fake_jax = types.ModuleType("jax")
+    fake_jax.devices = lambda: devices
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    assert backend_utils.get_hardware_metadata("jax") == {
+        "accelerator": "GPU",
+        "device_name": "Fake GPU",
+        "num_chips": 1,
+        "topology": "1x1",
+    }
+
+
+def test_tensorflow_version_falls_back_to_other_distributions(
+    monkeypatch,
+) -> None:
+    versions = {"tensorflow-cpu": "2.19.0"}
+    monkeypatch.setattr(
+        backend_utils, "get_package_version", lambda pkg: versions.get(pkg)
+    )
+    assert backend_utils.get_backend_version("tensorflow") == "2.19.0"
+
+    versions.clear()
+    versions["tensorflow-macos"] = "2.16.2"
+    assert backend_utils.get_backend_version("tensorflow") == "2.16.2"
+
+    versions.clear()
+    fake_tf = types.ModuleType("tensorflow")
+    fake_tf.__version__ = "2.20.0"
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+    assert backend_utils.get_backend_version("tensorflow") == "2.20.0"
+
+    monkeypatch.setitem(sys.modules, "tensorflow", None)
+    assert backend_utils.get_backend_version("tensorflow") == "unknown"
 
 
 def test_tensorflow_sync_uses_numpy_not_async_wait(monkeypatch) -> None:

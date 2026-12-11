@@ -2,9 +2,12 @@ import os
 import platform
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
+
+from keras_benchmarks import __version__
 
 
 def get_package_version(package_name: str) -> str | None:
@@ -14,32 +17,60 @@ def get_package_version(package_name: str) -> str | None:
         return None
 
 
-def get_benchmarks_version() -> str:
-    repo_root = Path(__file__).resolve().parent.parent
+def _is_this_project(root: Path) -> bool:
     try:
-        output = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=repo_root,
-            stderr=subprocess.DEVNULL,
-            text=True,
+        with (root / "pyproject.toml").open("rb") as f:
+            return tomllib.load(f).get("project", {}).get("name") == (
+                "keras-benchmarks"
+            )
+    except (OSError, ValueError):
+        return False
+
+
+def get_benchmarks_version() -> str:
+    package_dir = Path(__file__).resolve().parent
+    try:
+        # An installed copy can sit inside a git checkout, of this project
+        # or another, so only trust git for the checkout's own source.
+        toplevel = Path(
+            subprocess.check_output(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=package_dir,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
         )
-        sha = output.strip()
-        if sha:
-            try:
-                dirty_output = subprocess.check_output(
-                    ["git", "status", "--porcelain", "--untracked-files=no"],
-                    cwd=repo_root,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-                if dirty_output.strip():
-                    return f"{sha}-dirty"
-            except (OSError, subprocess.SubprocessError):
-                pass
-            return sha
+        if package_dir == toplevel / "keras_benchmarks" and _is_this_project(
+            toplevel
+        ):
+            output = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=package_dir,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            sha = output.strip()
+            if sha:
+                try:
+                    dirty_output = subprocess.check_output(
+                        [
+                            "git",
+                            "status",
+                            "--porcelain",
+                            "--untracked-files=no",
+                        ],
+                        cwd=package_dir,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    if dirty_output.strip():
+                        return f"{sha}-dirty"
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                return sha
     except (OSError, subprocess.SubprocessError):
         pass
-    return get_package_version("keras-benchmarks") or "0.0.1"
+    return get_package_version("keras-benchmarks") or __version__
 
 
 def get_host_ram_gb() -> float:
@@ -192,19 +223,20 @@ class JaxAdapter(BackendAdapter):
             if devices:
                 plat = devices[0].platform
                 kind = getattr(devices[0], "device_kind", plat)
+                # The workload runs on the default device only.
                 if plat == "tpu":
                     return {
                         "accelerator": "TPU",
                         "device_name": str(kind),
-                        "num_chips": len(devices),
-                        "topology": f"{len(devices)}x1",
+                        "num_chips": 1,
+                        "topology": "1x1",
                     }
                 if plat == "gpu":
                     return {
                         "accelerator": "GPU",
                         "device_name": str(kind),
-                        "num_chips": len(devices),
-                        "topology": f"{len(devices)}x1",
+                        "num_chips": 1,
+                        "topology": "1x1",
                     }
         except Exception:
             pass
@@ -254,6 +286,23 @@ class TensorFlowAdapter(BackendAdapter):
     name = "tensorflow"
     distribution_name = "tensorflow"
     supports_compile = True
+    # Other PyPI names that provide the `tensorflow` module.
+    alternate_distribution_names = ("tensorflow-cpu", "tensorflow-macos")
+
+    def get_backend_version(self) -> str:
+        for dist_name in (
+            self.distribution_name,
+            *self.alternate_distribution_names,
+        ):
+            version = get_package_version(dist_name)
+            if version:
+                return version
+        try:
+            import tensorflow as tf
+
+            return str(tf.__version__)
+        except Exception:
+            return "unknown"
 
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
@@ -271,8 +320,8 @@ class TensorFlowAdapter(BackendAdapter):
                 return {
                     "accelerator": "GPU",
                     "device_name": str(device_name),
-                    "num_chips": len(gpus),
-                    "topology": f"{len(gpus)}x1",
+                    "num_chips": 1,
+                    "topology": "1x1",
                 }
         except Exception:
             pass
@@ -350,12 +399,11 @@ class TorchAdapter(BackendAdapter):
                 index = device.index
                 if index is None:
                     index = torch.cuda.current_device()
-                count = torch.cuda.device_count()
                 return {
                     "accelerator": "GPU",
                     "device_name": torch.cuda.get_device_name(index),
-                    "num_chips": count,
-                    "topology": f"{count}x1",
+                    "num_chips": 1,
+                    "topology": "1x1",
                 }
             if device.type == "mps":
                 return {

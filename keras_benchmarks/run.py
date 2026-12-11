@@ -102,6 +102,12 @@ def main(argv: list[str] | None = None) -> int:
     backends = [b.strip() for b in args.backend.split(",") if b.strip()]
     if not backends:
         parser.error("At least one backend must be specified.")
+    unsupported = [b for b in backends if b not in SUPPORTED_BACKENDS]
+    if unsupported:
+        parser.error(
+            f"Unsupported backend '{unsupported[0]}'. "
+            f"Choose from: {', '.join(SUPPORTED_BACKENDS)}."
+        )
 
     failed_backends: list[str] = []
     for backend in backends:
