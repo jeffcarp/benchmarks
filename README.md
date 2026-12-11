@@ -27,16 +27,15 @@ uv run --no-sync keras-benchmarks \
   --workload inference \
   --backend jax \
   --model mlp \
-  --compile-mode compiled \
-  --source community
+  --compile-mode compiled
 ```
 
-`--source` labels who produced the result: `internal`, `partner` or `community` (the default is `internal`, so pass `community` for your own runs).
+`--source` labels who produced the result: `community` (default), `partner`, or `internal`.
 
 Or run across multiple backends sequentially (each in its own subprocess):
 
 ```bash
-uv run --no-sync keras-benchmarks --backend jax,numpy --model mlp --source community
+uv run --no-sync keras-benchmarks --backend jax,numpy --model mlp
 ```
 
 `ms_per_step` is the time for a run of back-to-back steps divided by the step count, with the device synced at the end. It measures throughput per step, not the latency of a single step.

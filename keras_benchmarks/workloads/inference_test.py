@@ -173,3 +173,4 @@ def test_run_inference_default_compile_mode_resolves_per_backend(
     )
     assert result.compile_mode == "eager"
     assert result.compile_time_s is None
+    assert result.source == "community"

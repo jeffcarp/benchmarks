@@ -73,11 +73,15 @@ def test_run_end_to_end_jax_and_numpy(tmp_path) -> None:
         assert len(record["ms_per_step_runs"]) == 2
         assert record["ms_per_step"] > 0.0
         assert record["host_peak_memory_gb"] > 0.0
+        assert record["source"] == "community"
 
 
 def test_run_parser_validates_model_and_matches_inference() -> None:
     with pytest.raises(SystemExit):
         run.build_arg_parser().parse_args(["--model", "nonexistent"])
+
+    parsed = run.build_arg_parser().parse_args([])
+    assert parsed.source == "community"
 
     run_options = _shared_parser_options(run.build_arg_parser())
     inference_options = _shared_parser_options(inference.build_arg_parser())

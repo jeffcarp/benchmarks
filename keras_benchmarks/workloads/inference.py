@@ -78,7 +78,7 @@ def run_inference(
     num_warmup_runs: int = 1,
     num_repeats: int = 5,
     steps_per_repeat: int | None = None,
-    source: str = "internal",
+    source: str = "community",
     min_repeat_ms: float = 200.0,
 ) -> results.BenchmarkResult:
     if batch_size < 1:
@@ -230,9 +230,9 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--source",
-        default="internal",
-        choices=("internal", "partner", "community"),
-        help="Submission source label (default: internal).",
+        default="community",
+        choices=("community", "partner", "internal"),
+        help="Submission source label (default: community).",
     )
     parser.add_argument(
         "--results-dir",

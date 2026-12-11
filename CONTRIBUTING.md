@@ -37,15 +37,14 @@ Follow these steps to clone the repository, run a benchmark on your hardware, an
    ```
 
 3. **Run the benchmark:**
-   Run the benchmark CLI (use `--source community` or `--source partner` as appropriate). Each config runs in a fresh subprocess and writes a single JSON file under `results/<YYYY-MM>/`:
+   Run the benchmark CLI (`--source` defaults to `community`; pass `--source partner` or `--source internal` as appropriate). Each config runs in a fresh subprocess and writes a single JSON file under `results/<YYYY-MM>/`:
 
    ```bash
    uv run --no-sync keras-benchmarks \
      --workload inference \
      --backend jax \
      --model mlp \
-     --compile-mode compiled \
-     --source community
+     --compile-mode compiled
    ```
 
 4. **Verify your results:**
