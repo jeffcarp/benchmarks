@@ -30,8 +30,11 @@ Follow these steps to clone the repository, run a benchmark on your hardware, an
    uv pip install jax
    ```
 
-   > [!NOTE]
-   > `keras-mlx` currently requires Keras from `master` until Keras 3.16 is released (`uv pip install git+https://github.com/keras-team/keras.git`).
+   For the MLX backend on Apple silicon, install Keras with its `mlx` extra (this pulls in `keras-mlx`):
+
+   ```bash
+   uv pip install "keras[mlx]"
+   ```
 
 3. **Run the benchmark:**
    Run the benchmark CLI (use `--source community` or `--source partner` as appropriate). Each config runs in a fresh subprocess and writes a single JSON file under `results/<YYYY-MM>/`:

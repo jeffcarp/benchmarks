@@ -8,8 +8,8 @@ Public, multi-backend end-to-end and layer benchmarks for [Keras](https://keras.
 ## Goals
 
 1. **Demonstrate multi-backend Keras:** Run identical workloads across backends (`JAX`, `TensorFlow`, `PyTorch`, `MLX`, `OpenVINO`, `Paddle`, `NumPy`).
-2. **Measure and improve Keras performance:** Track throughput, step latency, time-to-first-token (TTFT), compile time, and peak device memory, and compare against non-Keras baselines.
-3. **Improve end-to-end coverage:** Exercise real-world workflows (inference, fine-tuning, quantization, etc.) across accelerators (`TPU`, `GPU`, `CPU`, `Apple Silicon`, `Intel NPU`, `AMD ROCm`).
+2. **Measure and improve Keras performance:** Track throughput (`ms_per_step`), time-to-first-token (TTFT), compile time, and peak device memory, and compare against non-Keras baselines.
+3. **Improve end-to-end coverage:** Exercise real-world workflows (inference, fine-tuning, quantization, etc.) across accelerators (`TPU`, `GPU`, `CPU`, `Intel NPU`, `AMD ROCm`). Apple silicon GPU runs are reported as `GPU`.
 
 ## Quickstart
 
@@ -27,14 +27,19 @@ uv run --no-sync keras-benchmarks \
   --workload inference \
   --backend jax \
   --model mlp \
-  --compile-mode compiled
+  --compile-mode compiled \
+  --source community
 ```
+
+`--source` labels who produced the result: `internal`, `partner` or `community` (the default is `internal`, so pass `community` for your own runs).
 
 Or run across multiple backends sequentially (each in its own subprocess):
 
 ```bash
-uv run --no-sync keras-benchmarks --backend jax,numpy --model mlp
+uv run --no-sync keras-benchmarks --backend jax,numpy --model mlp --source community
 ```
+
+`ms_per_step` is the time for a run of back-to-back steps divided by the step count, with the device synced at the end. It measures throughput per step, not the latency of a single step.
 
 Per-run JSON results are written to `results/<YYYY-MM>/` using the filename format:
 
