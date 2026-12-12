@@ -31,6 +31,8 @@ def run_benchmark_subprocess(
     results_dir: str,
     steps_per_repeat: int | None = None,
     min_repeat_ms: float = 200.0,
+    distribution: str | None = None,
+    num_devices: int | None = None,
 ) -> None:
     if workload not in SUPPORTED_WORKLOADS:
         raise ValueError(
@@ -71,6 +73,10 @@ def run_benchmark_subprocess(
     ]
     if steps_per_repeat is not None:
         cmd += ["--steps-per-repeat", str(steps_per_repeat)]
+    if distribution is not None:
+        cmd += ["--distribution", distribution]
+    if num_devices is not None:
+        cmd += ["--num-devices", str(num_devices)]
     subprocess.run(cmd, env=env, check=True)
 
 
@@ -108,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
             f"Unsupported backend '{unsupported[0]}'. "
             f"Choose from: {', '.join(SUPPORTED_BACKENDS)}."
         )
+    if args.num_devices is not None and args.distribution is None:
+        parser.error("--num-devices needs --distribution.")
 
     failed_backends: list[str] = []
     for backend in backends:
@@ -128,6 +136,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             failed_backends.append(backend)
             continue
+        if args.distribution is not None:
+            try:
+                backend_utils.check_distribution(backend, args.distribution)
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+                failed_backends.append(backend)
+                continue
         try:
             run_benchmark_subprocess(
                 workload=args.workload,
@@ -142,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
                 min_repeat_ms=args.min_repeat_ms,
                 source=args.source,
                 results_dir=args.results_dir,
+                distribution=args.distribution,
+                num_devices=args.num_devices,
             )
         except subprocess.CalledProcessError as exc:
             print(

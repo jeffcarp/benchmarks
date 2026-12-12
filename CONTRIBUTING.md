@@ -48,6 +48,8 @@ Follow these steps to clone the repository, run a benchmark on your hardware, an
      --compile-mode compiled
    ```
 
+   To benchmark several devices, add `--distribution data_parallel` (JAX only for now). See [Multi-device runs](README.md#multi-device-runs).
+
 4. **Verify your results:**
    Inspect the generated JSON file in `results/<YYYY-MM>/` to confirm hardware metadata and timings look accurate.
 
@@ -60,7 +62,7 @@ Follow these steps to clone the repository, run a benchmark on your hardware, an
    git push -u origin bench/<backend>-<model>
    ```
 
-   In your PR description, briefly summarize your hardware (`device_name`, OS), backend version, and any relevant environment details.
+   In your PR description, briefly summarize your hardware (`device_name`, device count, OS), backend version, and any relevant environment details.
 
 ## Development
 

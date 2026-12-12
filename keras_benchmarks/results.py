@@ -30,6 +30,8 @@ class BenchmarkResult:
     device_name: str
     num_chips: int
     topology: str
+    # The `keras.distribution` strategy, or None for a single-device run.
+    distribution: str | None = None
     host_ram_gb: float
     host_os: str
     model: str

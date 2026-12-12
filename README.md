@@ -47,3 +47,31 @@ results/<YYYY-MM>/{workload}-{backend}-{accelerator}-{topology}-{model}-{compile
 ```
 
 See [Submitting Benchmark Results](CONTRIBUTING.md#submitting-benchmark-results) for a step-by-step guide on running benchmarks and opening a PR.
+
+## Multi-device runs
+
+Pass `--distribution data_parallel` to replicate the model on several devices with `keras.distribution.DataParallel` and split each batch across them. `--batch-size` is the global batch and must divide evenly by the device count. `--num-devices` uses the first N devices (the default is all of them):
+
+```bash
+uv run --no-sync keras-benchmarks \
+  --backend jax \
+  --model resnet50 \
+  --distribution data_parallel \
+  --num-devices 4 \
+  --batch-size 128 \
+  --source community
+```
+
+`num_chips` and `topology` in the result come from the device mesh, so this run reports `4` and `1x4`. Only the JAX backend supports `--distribution` so far, and it needs Keras 3.10 or newer.
+
+To try it on a machine without several accelerators, give JAX four virtual CPU devices:
+
+```bash
+JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 \
+  uv run --no-sync keras-benchmarks --backend jax --model mlp \
+  --distribution data_parallel --results-dir /tmp/keras-benchmarks
+```
+
+If `JAX_NUM_CPU_DEVICES` is set, newer JAX releases use it in place of the XLA flag. Virtual devices share one CPU, so these results are only for testing the harness. The run prints a warning, and the result should not be submitted.
+
+Device peak memory is the highest peak of any device in the mesh. JAX cannot reset it, so calling `run_inference()` several times in one Python process can report the peak of an earlier run. Each CLI run starts a fresh process and is not affected.

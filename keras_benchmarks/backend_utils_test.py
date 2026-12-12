@@ -1,8 +1,11 @@
+import importlib.util
+import os
 import platform
 import subprocess
 import sys
 import types
 
+import numpy as np
 import pytest
 
 import keras_benchmarks
@@ -971,3 +974,218 @@ def test_torch_output_device_does_not_load_keras(monkeypatch) -> None:
     assert [(name, d.type, d.index) for name, d in calls] == [
         ("cuda.synchronize", "cuda", 1),
     ]
+
+
+@pytest.mark.parametrize(
+    ("mesh_shape", "expected"),
+    [((1,), "1x1"), ((4,), "1x4"), ((2, 4), "2x4"), ((2, 2, 2), "2x2x2")],
+)
+def test_format_topology(mesh_shape, expected) -> None:
+    assert backend_utils.format_topology(mesh_shape) == expected
+
+
+@pytest.mark.parametrize(
+    "backend", ["tensorflow", "torch", "mlx", "openvino", "paddle", "numpy"]
+)
+def test_distribution_not_supported_yet_for_other_backends(backend) -> None:
+    message = f"not supported yet for backend '{backend}'"
+    with pytest.raises(backend_utils.RunConfigError, match=message):
+        backend_utils.check_distribution(backend, "data_parallel")
+    with pytest.raises(backend_utils.RunConfigError, match=message):
+        backend_utils.make_distribution(backend, "data_parallel", 2)
+
+
+def test_check_distribution_rejects_unknown_names() -> None:
+    backend_utils.check_distribution("jax", "data_parallel")
+    with pytest.raises(ValueError, match="Unsupported distribution"):
+        backend_utils.check_distribution("jax", "model_parallel")
+
+
+class _FakeJaxDevice:
+    def __init__(self, platform, peak_bytes=None) -> None:
+        self.platform = platform
+        self.device_kind = f"Fake {platform.upper()}"
+        self._peak_bytes = peak_bytes
+
+    def memory_stats(self) -> dict[str, int] | None:
+        if self._peak_bytes is None:
+            return None
+        return {"peak_bytes_in_use": self._peak_bytes}
+
+
+def _fake_jax_distribution(
+    devices: list[_FakeJaxDevice], mesh_shape: tuple[int, ...]
+) -> object:
+    names = [f"{d.platform}:{i}" for i, d in enumerate(devices)]
+    return types.SimpleNamespace(
+        device_mesh=types.SimpleNamespace(
+            shape=mesh_shape,
+            devices=np.array(names).reshape(mesh_shape),
+            backend_mesh=types.SimpleNamespace(
+                devices=np.array(devices, dtype=object).reshape(mesh_shape)
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("mesh_shape", "topology"), [((4,), "1x4"), ((2, 2), "2x2")]
+)
+def test_jax_distribution_metadata_comes_from_the_mesh(
+    monkeypatch, mesh_shape, topology
+) -> None:
+    # Eight devices are visible but the mesh holds four.
+    visible = [_FakeJaxDevice("gpu") for _ in range(8)]
+    fake_jax = types.ModuleType("jax")
+    fake_jax.devices = lambda: visible
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+    dist = _fake_jax_distribution(visible[:4], mesh_shape)
+
+    assert backend_utils.get_distribution_metadata("jax", dist) == {
+        "accelerator": "GPU",
+        "device_name": "Fake GPU",
+        "num_chips": 4,
+        "topology": topology,
+    }
+
+
+def test_jax_distribution_metadata_on_cpu(monkeypatch) -> None:
+    monkeypatch.setattr(backend_utils, "_get_cpu_name", lambda: "AMD EPYC")
+    dist = _fake_jax_distribution([_FakeJaxDevice("cpu")] * 2, (2,))
+
+    assert backend_utils.get_distribution_metadata("jax", dist) == {
+        "accelerator": "CPU",
+        "device_name": "AMD EPYC",
+        "num_chips": 2,
+        "topology": "1x2",
+    }
+
+
+def test_jax_distribution_peak_memory_is_the_max_over_devices() -> None:
+    devices = [_FakeJaxDevice("gpu", 1024**3 * gb) for gb in (1, 3, 2, 1)]
+    dist = _fake_jax_distribution(devices, (4,))
+    assert backend_utils.get_distribution_peak_memory_gb("jax", dist) == 3.0
+
+    cpu_dist = _fake_jax_distribution([_FakeJaxDevice("cpu")] * 2, (2,))
+    assert (
+        backend_utils.get_distribution_peak_memory_gb("jax", cpu_dist) is None
+    )
+
+
+def test_jax_distribution_peak_memory_is_none_without_stats_on_a_device() -> (
+    None
+):
+    devices = [_FakeJaxDevice("gpu", 1024**3 * 3), _FakeJaxDevice("gpu")]
+    dist = _fake_jax_distribution(devices, (2,))
+    assert backend_utils.get_distribution_peak_memory_gb("jax", dist) is None
+
+
+def test_jax_distribution_rejects_mixed_device_kinds() -> None:
+    a100 = _FakeJaxDevice("gpu")
+    a100.device_kind = "NVIDIA A100"
+    h100 = _FakeJaxDevice("gpu")
+    h100.device_kind = "NVIDIA H100"
+    dist = _fake_jax_distribution([a100, h100], (2,))
+
+    with pytest.raises(
+        backend_utils.RunConfigError, match="NVIDIA A100, NVIDIA H100"
+    ):
+        backend_utils.get_distribution_metadata("jax", dist)
+
+
+def test_make_distribution_needs_keras_3_10(monkeypatch) -> None:
+    # Keras 3.9 has no `DeviceMesh.backend_mesh`.
+    fake_keras = types.ModuleType("keras")
+    fake_keras.__version__ = "3.9.2"
+    fake_keras.distribution = types.SimpleNamespace(
+        DeviceMesh=type("DeviceMesh", (), {}),
+        list_devices=lambda: pytest.fail("checked after the version"),
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    with pytest.raises(
+        backend_utils.RunConfigError, match="keras 3.10 or newer.*3.9.2"
+    ):
+        backend_utils.make_distribution("jax", "data_parallel")
+
+
+def test_make_distribution_reports_a_device_listing_failure(
+    monkeypatch,
+) -> None:
+    def list_devices():
+        raise RuntimeError("Unable to initialize backend 'tpu'")
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.__version__ = "3.10.0"
+    fake_keras.distribution = types.SimpleNamespace(
+        DeviceMesh=type("DeviceMesh", (), {"backend_mesh": None}),
+        list_devices=list_devices,
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    with pytest.raises(
+        backend_utils.RunConfigError, match="Unable to initialize backend 'tpu'"
+    ):
+        backend_utils.make_distribution("jax", "data_parallel")
+
+
+_DATA_PARALLEL_SCRIPT = """
+import keras
+import numpy as np
+import pytest
+
+from keras_benchmarks import backend_utils
+from keras_benchmarks.workloads import inference
+
+with pytest.raises(backend_utils.RunConfigError, match="lists 4 devices"):
+    backend_utils.make_distribution("jax", "data_parallel", 5)
+all_devices = backend_utils.make_distribution("jax", "data_parallel")
+assert all_devices.device_mesh.shape == (4,)
+
+
+def ids(devices):
+    return sorted(device.id for device in devices)
+
+
+dist = backend_utils.make_distribution("jax", "data_parallel", 2)
+# The first two devices, checked apart from the mesh under test.
+assert ids(dist.device_mesh.backend_mesh.devices.flat) == [0, 1]
+keras.distribution.set_distribution(dist)
+model, input_shape, _ = inference.build_model("mlp")
+for variable in model.trainable_variables:
+    assert variable.value.sharding.is_fully_replicated
+    assert ids(variable.value.sharding.device_set) == [0, 1]
+
+host = np.asarray(keras.random.normal((4, *input_shape)))
+x = keras.ops.convert_to_tensor(host)
+x = backend_utils.distribute_input("jax", dist, x)
+halves = sorted(x.addressable_shards, key=lambda s: s.device.id)
+np.testing.assert_array_equal(
+    np.concatenate([np.asarray(s.data) for s in halves]), host
+)
+for mode in ("compiled", "eager"):
+    y = backend_utils.make_inference_step(model, "jax", mode)(x)
+    # Each device computes its own half of the batch.
+    shards = sorted((s.device.id, s.data.shape) for s in y.addressable_shards)
+    assert shards == [(0, (2, 1000)), (1, (2, 1000))], shards
+"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax") is None, reason="needs jax")
+def test_jax_data_parallel_runs_on_every_mesh_device() -> None:
+    xla_flags = os.environ.get("XLA_FLAGS", "")
+    env = {
+        **os.environ,
+        "KERAS_BACKEND": "jax",
+        "JAX_PLATFORMS": "cpu",
+        "JAX_NUM_CPU_DEVICES": "4",
+        "XLA_FLAGS": (
+            f"{xla_flags} --xla_force_host_platform_device_count=4".strip()
+        ),
+    }
+    # A fresh process, as JAX fixes its device count when it starts.
+    subprocess.run(
+        [sys.executable, "-c", _DATA_PARALLEL_SCRIPT],
+        env=env,
+        check=True,
+    )

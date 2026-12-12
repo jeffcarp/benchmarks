@@ -1,5 +1,7 @@
 import argparse
+import importlib.util
 import json
+import os
 import platform
 import subprocess
 
@@ -212,3 +214,183 @@ def test_run_passes_steps_per_repeat_only_when_set(
     else:
         index = cmd.index("--steps-per-repeat")
         assert cmd[index : index + 2] == expected
+
+
+@pytest.mark.parametrize(
+    ("distribution", "num_devices", "expected"),
+    [
+        (None, None, []),
+        ("data_parallel", None, ["--distribution", "data_parallel"]),
+        (
+            "data_parallel",
+            2,
+            ["--distribution", "data_parallel", "--num-devices", "2"],
+        ),
+    ],
+)
+def test_run_passes_distribution_args_only_when_set(
+    monkeypatch, distribution, num_devices, expected
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: commands.append(cmd)
+    )
+    run.run_benchmark_subprocess(
+        workload="inference",
+        backend="jax",
+        model="mlp",
+        compile_mode="compiled",
+        precision="float32",
+        batch_size=4,
+        num_warmup_runs=1,
+        num_repeats=1,
+        source="internal",
+        results_dir="results",
+        distribution=distribution,
+        num_devices=num_devices,
+    )
+    (cmd,) = commands
+    assert cmd[cmd.index("--results-dir") + 2 :] == expected
+
+
+def test_run_forwards_distribution_and_skips_unsupported_backends(
+    monkeypatch, capsys
+) -> None:
+    calls: list[tuple[str, str | None, int | None]] = []
+
+    def fake_run_subprocess(
+        *,
+        backend: str,
+        distribution: str | None,
+        num_devices: int | None,
+        **_kwargs: object,
+    ) -> None:
+        calls.append((backend, distribution, num_devices))
+
+    monkeypatch.setattr(run, "run_benchmark_subprocess", fake_run_subprocess)
+    exit_code = run.main(
+        [
+            "--backend",
+            "jax,numpy,torch",
+            "--distribution",
+            "data_parallel",
+            "--num-devices",
+            "2",
+        ]
+    )
+    assert exit_code == 1
+    assert calls == [("jax", "data_parallel", 2)]
+    stderr = capsys.readouterr().err
+    for backend in ("numpy", "torch"):
+        assert f"not supported yet for backend '{backend}'" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_run_rejects_num_devices_without_distribution(
+    monkeypatch, capsys
+) -> None:
+    attempted: list[str] = []
+    monkeypatch.setattr(
+        run,
+        "run_benchmark_subprocess",
+        lambda *, backend, **_kwargs: attempted.append(backend),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run.main(["--backend", "jax", "--num-devices", "2"])
+    assert exc_info.value.code == 2
+    assert attempted == []
+    assert "--num-devices needs --distribution" in capsys.readouterr().err
+
+
+def _use_four_virtual_cpus(monkeypatch) -> None:
+    """Give the JAX subprocesses four CPU devices, whatever the host has."""
+    xla_flags = os.environ.get("XLA_FLAGS", "")
+    monkeypatch.setenv(
+        "XLA_FLAGS",
+        f"{xla_flags} --xla_force_host_platform_device_count=4".strip(),
+    )
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
+    monkeypatch.setenv("JAX_NUM_CPU_DEVICES", "4")
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax") is None, reason="needs jax")
+def test_run_data_parallel_on_virtual_jax_devices(
+    monkeypatch, tmp_path, capfd
+) -> None:
+    # Four virtual CPU devices, of which the run uses two.
+    _use_four_virtual_cpus(monkeypatch)
+    common_args = [
+        "--backend",
+        "jax",
+        "--model",
+        "mlp",
+        "--batch-size",
+        "4",
+        "--num-repeats",
+        "1",
+        "--steps-per-repeat",
+        "1",
+    ]
+    exit_code = run.main(
+        [
+            *common_args,
+            "--distribution",
+            "data_parallel",
+            "--num-devices",
+            "2",
+            "--results-dir",
+            str(tmp_path / "distributed"),
+        ]
+    )
+    assert exit_code == 0
+    assert "Do not submit this result" in capfd.readouterr().err
+    exit_code = run.main(
+        [*common_args, "--results-dir", str(tmp_path / "single")]
+    )
+    assert exit_code == 0
+    assert "warning" not in capfd.readouterr().err
+
+    (distributed_file,) = (tmp_path / "distributed").rglob("*.json")
+    (single_file,) = (tmp_path / "single").rglob("*.json")
+    assert "-CPU-1x2-mlp-" in distributed_file.name
+    assert "-CPU-1x1-mlp-" in single_file.name
+    distributed = json.loads(distributed_file.read_text(encoding="utf-8"))
+    single = json.loads(single_file.read_text(encoding="utf-8"))
+    assert distributed["distribution"] == "data_parallel"
+    assert (distributed["num_chips"], distributed["topology"]) == (2, "1x2")
+    assert distributed["batch_size"] == 4
+    # Visible devices do not count without a distribution.
+    assert "distribution" not in single
+    assert (single["num_chips"], single["topology"]) == (1, "1x1")
+    assert distributed["device_name"] == single["device_name"]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax") is None, reason="needs jax")
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--num-devices", "5"], "lists 4 devices"),
+        (["--num-devices", "3", "--batch-size", "4"], "batch_size"),
+    ],
+)
+def test_run_reports_device_errors_without_a_traceback(
+    monkeypatch, tmp_path, capfd, args, message
+) -> None:
+    _use_four_virtual_cpus(monkeypatch)
+    exit_code = run.main(
+        [
+            "--backend",
+            "jax",
+            "--distribution",
+            "data_parallel",
+            *args,
+            "--results-dir",
+            str(tmp_path),
+        ]
+    )
+    assert exit_code == 1
+    err = capfd.readouterr().err
+    assert "Traceback" not in err
+    assert "error: " in err and message in err
+    assert "Benchmark failed for backend 'jax' (exit code 2)." in err
+    assert list(tmp_path.iterdir()) == []

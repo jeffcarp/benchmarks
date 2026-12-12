@@ -246,3 +246,19 @@ def test_validator_cli_accepts_valid_results(
         f"Validated {int(has_results)} benchmark result"
         in capsys.readouterr().out
     )
+
+
+def test_distribution_is_written_only_when_set() -> None:
+    assert "distribution" not in _make_sample_result().to_dict()
+
+    result = _make_sample_result(
+        num_chips=4, topology="1x4", distribution="data_parallel"
+    )
+    payload = result.to_dict()
+    assert payload["distribution"] == "data_parallel"
+    assert payload["schema_version"] == 1
+    keys = list(payload)
+    assert keys[keys.index("topology") + 1] == "distribution"
+    assert format_result_filename(result) == (
+        "inference-jax-CPU-1x4-mlp-compiled-float32-abc12345.json"
+    )

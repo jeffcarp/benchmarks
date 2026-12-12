@@ -10,6 +10,13 @@ from pathlib import Path
 
 from keras_benchmarks import __version__
 
+# `keras.distribution` strategies the harness knows how to set up.
+SUPPORTED_DISTRIBUTIONS = ("data_parallel",)
+
+
+class RunConfigError(ValueError):
+    """A run setting the backend or its devices cannot meet."""
+
 
 def get_package_version(package_name: str) -> str | None:
     try:
@@ -134,6 +141,12 @@ def get_host_peak_memory_gb() -> float | None:
     return round((max_rss * 1024) / (1024**3), 4)
 
 
+def format_topology(mesh_shape: tuple[int, ...]) -> str:
+    """Join a device mesh shape with "x", padded to at least two axes."""
+    dims = (1,) * (2 - len(mesh_shape)) + tuple(mesh_shape)
+    return "x".join(str(d) for d in dims)
+
+
 class BackendAdapter:
     """Base adapter for backend-specific metadata, sync, and memory."""
 
@@ -149,6 +162,8 @@ class BackendAdapter:
     plugin_name: str | None = None
     # Whether the backend supports compiled execution mode.
     supports_compile: bool = False
+    # Names from SUPPORTED_DISTRIBUTIONS the backend can run.
+    supported_distributions: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -236,6 +251,79 @@ class BackendAdapter:
             return self.make_eager_inference_step(model)
         return self.make_compiled_inference_step(model)
 
+    def check_distribution(self, distribution: str) -> None:
+        if distribution not in SUPPORTED_DISTRIBUTIONS:
+            raise RunConfigError(
+                f"Unsupported distribution '{distribution}'. "
+                f"Choose from: {', '.join(SUPPORTED_DISTRIBUTIONS)}."
+            )
+        if distribution not in self.supported_distributions:
+            raise RunConfigError(
+                f"distribution='{distribution}' is not supported yet for "
+                f"backend '{self.name}'."
+            )
+
+    def make_distribution(
+        self, distribution: str, num_devices: int | None = None
+    ) -> object:
+        """Return the `keras.distribution` to set before building the model.
+
+        Uses the first `num_devices` devices from
+        `keras.distribution.list_devices()`, or all of them when it is None.
+        """
+        self.check_distribution(distribution)
+        import keras
+
+        # Keras 3.10 is the first release with `DeviceMesh.backend_mesh`.
+        if not hasattr(keras.distribution.DeviceMesh, "backend_mesh"):
+            raise RunConfigError(
+                f"distribution='{distribution}' needs keras 3.10 or newer. "
+                f"Found keras {keras.__version__}."
+            )
+        try:
+            devices = keras.distribution.list_devices()
+        except Exception as exc:
+            raise RunConfigError(
+                f"Backend '{self.name}' could not list its devices. "
+                f"Received: {exc}"
+            ) from exc
+        if num_devices is None:
+            num_devices = len(devices)
+        if not 1 <= num_devices <= len(devices):
+            raise RunConfigError(
+                f"Backend '{self.name}' lists {len(devices)} devices. "
+                f"Received: num_devices={num_devices}"
+            )
+        return keras.distribution.DataParallel(devices=devices[:num_devices])
+
+    def distribute_input(self, distribution: object, x: object) -> object:
+        """Place the global batch `x` with the distribution's data layout."""
+        import keras
+
+        layout = distribution.get_data_layout(x.shape)
+        return keras.distribution.distribute_tensor(x, layout)
+
+    def get_distribution_metadata(
+        self, distribution: object
+    ) -> dict[str, object]:
+        """Describe the devices in the distribution's device mesh."""
+        mesh = distribution.device_mesh
+        # Keras names devices "<type>:<id>", for example "gpu:0".
+        accelerator = str(mesh.devices.flat[0]).split(":")[0].upper()
+        return {
+            "accelerator": accelerator,
+            "device_name": (
+                _get_cpu_name() if accelerator == "CPU" else accelerator
+            ),
+            "num_chips": int(mesh.devices.size),
+            "topology": format_topology(mesh.shape),
+        }
+
+    def get_distribution_peak_memory_gb(
+        self, distribution: object
+    ) -> float | None:
+        return None
+
 
 class JaxAdapter(BackendAdapter):
     """Backend adapter for JAX."""
@@ -243,6 +331,7 @@ class JaxAdapter(BackendAdapter):
     name = "jax"
     distribution_name = "jax"
     supports_compile = True
+    supported_distributions = SUPPORTED_DISTRIBUTIONS
 
     @staticmethod
     def _device() -> object | None:
@@ -307,6 +396,56 @@ class JaxAdapter(BackendAdapter):
         except Exception:
             pass
         return None
+
+    @staticmethod
+    def _device_kind(distribution: object) -> str:
+        devices = distribution.device_mesh.backend_mesh.devices.flat
+        kinds = sorted(
+            {str(getattr(d, "device_kind", d.platform)) for d in devices}
+        )
+        if len(kinds) > 1:
+            raise RunConfigError(
+                "The mesh mixes device kinds. Run on one kind, for example "
+                "with --num-devices or CUDA_VISIBLE_DEVICES. Received: "
+                f"{', '.join(kinds)}"
+            )
+        return kinds[0]
+
+    def make_distribution(
+        self, distribution: str, num_devices: int | None = None
+    ) -> object:
+        dist = super().make_distribution(distribution, num_devices)
+        self._device_kind(dist)
+        return dist
+
+    def get_distribution_metadata(
+        self, distribution: object
+    ) -> dict[str, object]:
+        metadata = super().get_distribution_metadata(distribution)
+        device_kind = self._device_kind(distribution)
+        if metadata["accelerator"] in ("GPU", "TPU"):
+            metadata["device_name"] = device_kind
+        return metadata
+
+    def get_distribution_peak_memory_gb(
+        self, distribution: object
+    ) -> float | None:
+        """Return the highest peak of any device in the mesh, not the sum.
+
+        That is what one device needs, the same as a single-device run reports.
+        Returns None if any device has no stats. JAX cannot reset the peak, so
+        it can come from an earlier run in the same process.
+        """
+        peaks = []
+        try:
+            for device in distribution.device_mesh.backend_mesh.devices.flat:
+                stats = device.memory_stats()
+                if not stats or "peak_bytes_in_use" not in stats:
+                    return None
+                peaks.append(stats["peak_bytes_in_use"])
+        except Exception:
+            return None
+        return round(max(peaks) / (1024**3), 4)
 
     def make_compiled_inference_step(
         self, model: object
@@ -703,3 +842,33 @@ def make_inference_step(
     compile_mode: str,
 ) -> Callable[[object], object]:
     return get_backend_adapter(backend).make_inference_step(model, compile_mode)
+
+
+def check_distribution(backend: str, distribution: str) -> None:
+    get_backend_adapter(backend).check_distribution(distribution)
+
+
+def make_distribution(
+    backend: str, distribution: str, num_devices: int | None = None
+) -> object:
+    return get_backend_adapter(backend).make_distribution(
+        distribution, num_devices
+    )
+
+
+def distribute_input(backend: str, distribution: object, x: object) -> object:
+    return get_backend_adapter(backend).distribute_input(distribution, x)
+
+
+def get_distribution_metadata(
+    backend: str, distribution: object
+) -> dict[str, object]:
+    return get_backend_adapter(backend).get_distribution_metadata(distribution)
+
+
+def get_distribution_peak_memory_gb(
+    backend: str, distribution: object
+) -> float | None:
+    return get_backend_adapter(backend).get_distribution_peak_memory_gb(
+        distribution
+    )
