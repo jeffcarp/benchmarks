@@ -6,6 +6,7 @@ import sys
 import time
 import types
 
+import numpy as np
 import pytest
 
 from keras_benchmarks import backend_utils
@@ -42,6 +43,7 @@ def _fake_run(monkeypatch, step_seconds: float) -> dict[str, int]:
     fake_keras.random = types.SimpleNamespace(
         normal=lambda shape, dtype="float32", seed=None: ("x", shape, dtype)
     )
+    fake_keras.ops = types.SimpleNamespace(cast=lambda x, _dtype: x)
     monkeypatch.setitem(sys.modules, "keras", fake_keras)
     monkeypatch.setattr(
         inference,
@@ -221,6 +223,9 @@ def _fake_distributed_run(
 
     def fake_distribute_input(_backend, distribution, x):
         assert distribution is dist
+        # The global batch is still on the host here.
+        assert isinstance(x, np.ndarray)
+        assert (x.shape[1:], x.dtype) == ((4,), "float32")
         events.append("distribute_input")
         return x
 
@@ -484,6 +489,16 @@ def recording_make_step(model, backend, compile_mode):
 
 
 backend_utils.make_inference_step = recording_make_step
+distribute_input = backend_utils.distribute_input
+
+
+def host_only_distribute_input(backend, distribution, x):
+    # A backend tensor here would sit whole on the default device.
+    assert isinstance(x, np.ndarray), type(x)
+    return distribute_input(backend, distribution, x)
+
+
+backend_utils.distribute_input = host_only_distribute_input
 
 
 def shards(array):
@@ -526,6 +541,17 @@ for mode in ("compiled", "eager"):
     # A later run in the same process is back on one device.
     result, *placement = run(mode)
     assert (result.topology, placement) == ("1x1", list(single)), placement
+
+# The cast to the policy's dtype keeps the batch on its devices.
+for dtype in ("float16", "bfloat16"):
+    _, x_shards, _ = run(
+        "compiled",
+        distribution="data_parallel",
+        num_devices=2,
+        precision=f"mixed_{dtype}",
+    )
+    assert calls[-1][0].dtype == dtype
+    assert x_shards == [(0, (2, 1024)), (1, (2, 1024))], x_shards
 
 
 def failing_build_model(_name):

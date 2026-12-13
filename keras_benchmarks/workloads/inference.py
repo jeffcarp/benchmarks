@@ -12,6 +12,8 @@ from datetime import datetime
 from datetime import timezone
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from keras_benchmarks import backend_utils
 from keras_benchmarks import results
 
@@ -167,13 +169,19 @@ def run_inference(
 
     with scope:
         model, input_shape, task = build_model(model_name)
-        # An int seed keeps Keras from creating its global seed generator
-        # here, whose state would stay on this run's devices.
-        x = keras.random.normal(
-            (batch_size, *input_shape), dtype=input_dtype, seed=0
-        )
-        if dist is not None:
+        if dist is None:
+            # An int seed keeps Keras from creating its global seed generator
+            # here, whose state would stay on this run's devices.
+            x = keras.random.normal(
+                (batch_size, *input_shape), dtype=input_dtype, seed=0
+            )
+        else:
+            # Built on the host, so no device ever holds the global batch.
+            x = np.random.default_rng(0).standard_normal(
+                (batch_size, *input_shape), dtype="float32"
+            )
             x = backend_utils.distribute_input(backend, dist, x)
+            x = keras.ops.cast(x, input_dtype)
         backend_utils.sync_backend(backend, x)
 
         step_fn = backend_utils.make_inference_step(
