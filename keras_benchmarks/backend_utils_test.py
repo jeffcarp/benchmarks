@@ -971,3 +971,162 @@ def test_torch_output_device_does_not_load_keras(monkeypatch) -> None:
     assert [(name, d.type, d.index) for name, d in calls] == [
         ("cuda.synchronize", "cuda", 1),
     ]
+
+
+def test_torch_mps_peak_memory_and_tuple_sync(monkeypatch) -> None:
+    calls = _install_fake_torch(monkeypatch, "mps", mps=True)
+    peak_bytes = int(2.5 * (1024**3))
+    sys.modules["torch"].mps.driver_allocated_memory = lambda: peak_bytes
+
+    assert backend_utils.get_device_peak_memory_gb("torch") == 2.5
+    backend_utils.sync_backend(
+        "torch", (_FakeTensor(_torch_device("mps")), "cache")
+    )
+    assert calls == [("mps.synchronize",)]
+
+
+def _install_fake_keras_ops_for_llm(monkeypatch) -> None:
+    class _FakeLogits:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __getitem__(self, key: object) -> tuple[str, object, object]:
+            return ("slice", self.value, key)
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        argmax=lambda x, axis=-1: ("argmax", x, axis),
+        cast=lambda x, dtype: ("cast", x, dtype),
+    )
+
+    class _FakeStatelessScope:
+        def __init__(self, state_mapping=None):
+            self.state_mapping = state_mapping
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    fake_keras.StatelessScope = _FakeStatelessScope
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+    return _FakeLogits
+
+
+def test_make_causal_lm_steps_jax_compiled(monkeypatch) -> None:
+    fake_logits_cls = _install_fake_keras_ops_for_llm(monkeypatch)
+    jit_calls = 0
+    fake_jax = types.ModuleType("jax")
+
+    def fake_jit(fn):
+        nonlocal jit_calls
+        jit_calls += 1
+        return fn
+
+    fake_jax.jit = fake_jit
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    cache_calls: list[tuple[object, object, object]] = []
+
+    class FakeLM:
+        trainable_variables = [types.SimpleNamespace(value="w")]
+        non_trainable_variables = [types.SimpleNamespace(value="s")]
+
+        def call_with_cache(self, token_ids, cache, idx):
+            cache_calls.append((token_ids, cache, idx))
+            return fake_logits_cls(token_ids), "h", ("cache", idx)
+
+    prefill, decode = backend_utils.make_causal_lm_steps(
+        FakeLM(), "jax", "compiled"
+    )
+    assert jit_calls == 2
+    tok, cache = prefill("prompt", "empty")
+    assert cache == ("cache", 0)
+    assert tok[0] == "cast"
+    tok2, cache2 = decode(tok, cache, 5)
+    assert cache2 == ("cache", 5)
+    assert cache_calls == [("prompt", "empty", 0), (tok, cache, 5)]
+
+
+def test_make_causal_lm_steps_mlx_and_tf_and_torch(monkeypatch) -> None:
+    fake_logits_cls = _install_fake_keras_ops_for_llm(monkeypatch)
+
+    class FakeLM:
+        def call_with_cache(self, token_ids, cache, idx):
+            return fake_logits_cls(token_ids), "h", ("cache", idx)
+
+    mlx_compiles = 0
+    mlx_pkg = types.ModuleType("mlx")
+    mlx_core = types.ModuleType("mlx.core")
+
+    def fake_mx_compile(fn):
+        nonlocal mlx_compiles
+        mlx_compiles += 1
+        return fn
+
+    mlx_core.compile = fake_mx_compile
+    mlx_pkg.core = mlx_core
+    monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
+    monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
+    p, d = backend_utils.make_causal_lm_steps(FakeLM(), "mlx", "compiled")
+    assert mlx_compiles == 2
+    assert p("p", "c")[1] == ("cache", 0)
+    assert d("t", "c", 3)[1] == ("cache", 3)
+
+    tf_kwargs: list[dict[str, object]] = []
+    fake_tf = types.ModuleType("tensorflow")
+
+    def fake_tf_fn(fn, **kwargs):
+        tf_kwargs.append(kwargs)
+        return fn
+
+    fake_tf.function = fake_tf_fn
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+    p, d = backend_utils.make_causal_lm_steps(
+        FakeLM(), "tensorflow", "compiled"
+    )
+    assert tf_kwargs == [{"jit_compile": False}, {"jit_compile": False}]
+    assert d("t", "c", 4)[1] == ("cache", 4)
+
+    no_grad_depth = 0
+    torch_compiles = 0
+
+    class FakeNoGrad:
+        def __enter__(self):
+            nonlocal no_grad_depth
+            no_grad_depth += 1
+
+        def __exit__(self, *_args):
+            nonlocal no_grad_depth
+            no_grad_depth -= 1
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.no_grad = FakeNoGrad
+
+    def fake_torch_compile(fn):
+        nonlocal torch_compiles
+        torch_compiles += 1
+
+        def wrapped(*args):
+            assert no_grad_depth > 0
+            return fn(*args)
+
+        return wrapped
+
+    fake_torch.compile = fake_torch_compile
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    p, d = backend_utils.make_causal_lm_steps(FakeLM(), "torch", "compiled")
+    assert torch_compiles == 2
+    assert p("p", "c")[1] == ("cache", 0)
+    assert d("t", "c", 2)[1] == ("cache", 2)
+    assert no_grad_depth == 0
+
+
+def test_make_causal_lm_steps_rejects_invalid_and_unsupported() -> None:
+    with pytest.raises(ValueError, match="Unsupported compile_mode"):
+        backend_utils.make_causal_lm_steps(object(), "jax", "invalid")
+
+    for backend in ("numpy", "openvino", "paddle"):
+        with pytest.raises(ValueError, match="not supported"):
+            backend_utils.make_causal_lm_steps(object(), backend, "compiled")

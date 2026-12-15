@@ -134,6 +134,35 @@ def get_host_peak_memory_gb() -> float | None:
     return round((max_rss * 1024) / (1024**3), 4)
 
 
+def _make_raw_causal_lm_steps(
+    model: object,
+) -> tuple[
+    Callable[[object, object], object],
+    Callable[[object, object, object], object],
+]:
+    import keras
+
+    ops = keras.ops
+
+    def _prefill(prompt_ids: object, cache: object) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(prompt_ids, cache, 0)
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    def _decode(
+        token_ids: object,
+        cache: object,
+        cache_update_index: object,
+    ) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(
+            token_ids, cache, cache_update_index
+        )
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    return _prefill, _decode
+
+
 class BackendAdapter:
     """Base adapter for backend-specific metadata, sync, and memory."""
 
@@ -236,6 +265,40 @@ class BackendAdapter:
             return self.make_eager_inference_step(model)
         return self.make_compiled_inference_step(model)
 
+    def make_eager_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        return _make_raw_causal_lm_steps(model)
+
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        raise ValueError(
+            f"compile_mode='compiled' is not supported for backend "
+            f"'{self.name}'."
+        )
+
+    def make_causal_lm_steps(
+        self, model: object, compile_mode: str
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        if compile_mode not in ("eager", "compiled"):
+            raise ValueError(
+                f"Unsupported compile_mode '{compile_mode}'. "
+                "Expected 'eager' or 'compiled'."
+            )
+        if compile_mode == "eager":
+            return self.make_eager_causal_lm_steps(model)
+        return self.make_compiled_causal_lm_steps(model)
+
 
 class JaxAdapter(BackendAdapter):
     """Backend adapter for JAX."""
@@ -327,6 +390,54 @@ class JaxAdapter(BackendAdapter):
             return y
 
         return lambda x: _jax_step(trainable_vars, non_trainable_vars, x)
+
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import jax
+
+        import keras
+
+        trainable_vars = [v.value for v in model.trainable_variables]
+        non_trainable_vars = [v.value for v in model.non_trainable_variables]
+        raw_prefill, raw_decode = _make_raw_causal_lm_steps(model)
+
+        def _state_mapping(
+            t_vars: list[object], nt_vars: list[object]
+        ) -> list[tuple[object, object]]:
+            return list(zip(model.trainable_variables, t_vars)) + list(
+                zip(model.non_trainable_variables, nt_vars)
+            )
+
+        @jax.jit
+        def _jax_prefill(t_vars, nt_vars, prompt_ids, cache):
+            with keras.StatelessScope(
+                state_mapping=_state_mapping(t_vars, nt_vars)
+            ):
+                return raw_prefill(prompt_ids, cache)
+
+        @jax.jit
+        def _jax_decode(t_vars, nt_vars, token_ids, cache, cache_update_index):
+            with keras.StatelessScope(
+                state_mapping=_state_mapping(t_vars, nt_vars)
+            ):
+                return raw_decode(token_ids, cache, cache_update_index)
+
+        return (
+            lambda prompt_ids, cache: _jax_prefill(
+                trainable_vars, non_trainable_vars, prompt_ids, cache
+            ),
+            lambda token_ids, cache, cache_update_index: _jax_decode(
+                trainable_vars,
+                non_trainable_vars,
+                token_ids,
+                cache,
+                cache_update_index,
+            ),
+        )
 
 
 class TensorFlowAdapter(BackendAdapter):
@@ -435,6 +546,20 @@ class TensorFlowAdapter(BackendAdapter):
             jit_compile=False,
         )
 
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import tensorflow as tf
+
+        raw_prefill, raw_decode = _make_raw_causal_lm_steps(model)
+        return (
+            tf.function(raw_prefill, jit_compile=False),
+            tf.function(raw_decode, jit_compile=False),
+        )
+
 
 class TorchAdapter(BackendAdapter):
     """Backend adapter for PyTorch."""
@@ -449,6 +574,12 @@ class TorchAdapter(BackendAdapter):
 
         if isinstance(output, torch.Tensor):
             return output.device
+        if (
+            isinstance(output, (tuple, list))
+            and output
+            and isinstance(output[0], torch.Tensor)
+        ):
+            return output[0].device
         try:
             import keras
 
@@ -509,6 +640,11 @@ class TorchAdapter(BackendAdapter):
             if device.type == "cuda":
                 peak_bytes = torch.cuda.max_memory_allocated(device)
                 return round(peak_bytes / (1024**3), 4)
+            if device.type == "mps" and hasattr(
+                torch.mps, "driver_allocated_memory"
+            ):
+                peak_bytes = torch.mps.driver_allocated_memory()
+                return round(peak_bytes / (1024**3), 4)
         except Exception:
             pass
         return None
@@ -536,6 +672,52 @@ class TorchAdapter(BackendAdapter):
                 return compiled_model(x, training=False)
 
         return _torch_compiled
+
+    def make_eager_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import torch
+
+        raw_prefill, raw_decode = _make_raw_causal_lm_steps(model)
+
+        def _prefill(prompt_ids: object, cache: object) -> object:
+            with torch.no_grad():
+                return raw_prefill(prompt_ids, cache)
+
+        def _decode(
+            token_ids: object, cache: object, cache_update_index: object
+        ) -> object:
+            with torch.no_grad():
+                return raw_decode(token_ids, cache, cache_update_index)
+
+        return _prefill, _decode
+
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import torch
+
+        raw_prefill, raw_decode = _make_raw_causal_lm_steps(model)
+        compiled_prefill = torch.compile(raw_prefill)
+        compiled_decode = torch.compile(raw_decode)
+
+        def _prefill(prompt_ids: object, cache: object) -> object:
+            with torch.no_grad():
+                return compiled_prefill(prompt_ids, cache)
+
+        def _decode(
+            token_ids: object, cache: object, cache_update_index: object
+        ) -> object:
+            with torch.no_grad():
+                return compiled_decode(token_ids, cache, cache_update_index)
+
+        return _prefill, _decode
 
 
 class MlxAdapter(BackendAdapter):
@@ -625,6 +807,17 @@ class MlxAdapter(BackendAdapter):
 
         return mx.compile(lambda x: model(x, training=False))
 
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import mlx.core as mx
+
+        raw_prefill, raw_decode = _make_raw_causal_lm_steps(model)
+        return mx.compile(raw_prefill), mx.compile(raw_decode)
+
 
 _BACKEND_ADAPTERS: dict[str, BackendAdapter] = {}
 
@@ -703,3 +896,16 @@ def make_inference_step(
     compile_mode: str,
 ) -> Callable[[object], object]:
     return get_backend_adapter(backend).make_inference_step(model, compile_mode)
+
+
+def make_causal_lm_steps(
+    model: object,
+    backend: str,
+    compile_mode: str,
+) -> tuple[
+    Callable[[object, object], object],
+    Callable[[object, object, object], object],
+]:
+    return get_backend_adapter(backend).make_causal_lm_steps(
+        model, compile_mode
+    )

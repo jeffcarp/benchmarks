@@ -38,6 +38,18 @@ Or run across multiple backends sequentially (each in its own subprocess):
 uv run --no-sync keras-benchmarks --backend jax,numpy --model mlp
 ```
 
+To benchmark a KerasHub `CausalLM` preset (prefill TTFT + autoregressive decode throughput, with `load_weights=False`), install `keras-hub` and pass `--preset`:
+
+```bash
+uv run --no-sync keras-benchmarks \
+  --workload inference \
+  --backend mlx \
+  --preset gemma3_1b \
+  --precision bfloat16 \
+  --prompt-len 64 \
+  --decode-len 64
+```
+
 `ms_per_step` is the time for a run of back-to-back steps divided by the step count, with the device synced at the end. It measures throughput per step, not the latency of a single step.
 
 Per-run JSON results are written to `results/<YYYY-MM>/` using the filename format:
