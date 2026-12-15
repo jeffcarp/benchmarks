@@ -21,16 +21,19 @@ SUPPORTED_WORKLOADS = ("inference",)
 def run_benchmark_subprocess(
     workload: str,
     backend: str,
-    model: str,
+    model: str | None,
     compile_mode: str,
     precision: str,
-    batch_size: int,
+    batch_size: int | None,
     num_warmup_runs: int,
     num_repeats: int,
     source: str,
     results_dir: str,
     steps_per_repeat: int | None = None,
     min_repeat_ms: float = 200.0,
+    preset: str | None = None,
+    prompt_len: int | None = None,
+    decode_len: int | None = None,
 ) -> None:
     if workload not in SUPPORTED_WORKLOADS:
         raise ValueError(
@@ -42,6 +45,8 @@ def run_benchmark_subprocess(
             f"Unsupported backend '{backend}'. "
             f"Choose from: {', '.join(SUPPORTED_BACKENDS)}."
         )
+    if preset is not None and model is not None:
+        raise ValueError("Cannot specify both model and preset.")
 
     env = os.environ.copy()
     env["KERAS_BACKEND"] = backend
@@ -50,14 +55,10 @@ def run_benchmark_subprocess(
         sys.executable,
         "-m",
         f"keras_benchmarks.workloads.{workload}",
-        "--model",
-        model,
         "--compile-mode",
         compile_mode,
         "--precision",
         precision,
-        "--batch-size",
-        str(batch_size),
         "--num-warmup-runs",
         str(num_warmup_runs),
         "--num-repeats",
@@ -69,6 +70,16 @@ def run_benchmark_subprocess(
         "--results-dir",
         results_dir,
     ]
+    if preset is not None:
+        cmd += ["--preset", preset]
+        if prompt_len is not None:
+            cmd += ["--prompt-len", str(prompt_len)]
+        if decode_len is not None:
+            cmd += ["--decode-len", str(decode_len)]
+    else:
+        cmd += ["--model", model or "mlp"]
+    if batch_size is not None:
+        cmd += ["--batch-size", str(batch_size)]
     if steps_per_repeat is not None:
         cmd += ["--steps-per-repeat", str(steps_per_repeat)]
     subprocess.run(cmd, env=env, check=True)
@@ -108,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
             f"Unsupported backend '{unsupported[0]}'. "
             f"Choose from: {', '.join(SUPPORTED_BACKENDS)}."
         )
+    if args.preset is not None and args.model is not None:
+        parser.error("Cannot specify both --model and --preset.")
 
     failed_backends: list[str] = []
     for backend in backends:
@@ -142,6 +155,9 @@ def main(argv: list[str] | None = None) -> int:
                 min_repeat_ms=args.min_repeat_ms,
                 source=args.source,
                 results_dir=args.results_dir,
+                preset=args.preset,
+                prompt_len=args.prompt_len,
+                decode_len=args.decode_len,
             )
         except subprocess.CalledProcessError as exc:
             print(
