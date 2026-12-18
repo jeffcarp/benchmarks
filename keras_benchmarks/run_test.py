@@ -394,3 +394,66 @@ def test_run_reports_device_errors_without_a_traceback(
     assert "error: " in err and message in err
     assert "Benchmark failed for backend 'jax' (exit code 2)." in err
     assert list(tmp_path.iterdir()) == []
+
+
+def test_run_passes_preset_args_to_subprocess(monkeypatch) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: commands.append(cmd)
+    )
+    exit_code = run.main(
+        [
+            "--backend",
+            "numpy",
+            "--preset",
+            "gemma4_2b",
+            "--prompt-len",
+            "64",
+            "--decode-len",
+            "32",
+            "--batch-size",
+            "2",
+        ]
+    )
+    assert exit_code == 0
+    (cmd,) = commands
+    assert "--model" not in cmd
+    assert cmd[cmd.index("--preset") + 1] == "gemma4_2b"
+    assert cmd[cmd.index("--prompt-len") + 1] == "64"
+    assert cmd[cmd.index("--decode-len") + 1] == "32"
+    assert cmd[cmd.index("--batch-size") + 1] == "2"
+
+
+def test_run_rejects_model_and_preset_together(monkeypatch) -> None:
+    attempted: list[str] = []
+    monkeypatch.setattr(
+        run,
+        "run_benchmark_subprocess",
+        lambda *, backend, **_kwargs: attempted.append(backend),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run.main(["--backend", "numpy", "--model", "mlp", "--preset", "gemma"])
+    assert exc_info.value.code == 2
+    assert attempted == []
+
+
+def test_run_rejects_distribution_and_preset_together(monkeypatch) -> None:
+    attempted: list[str] = []
+    monkeypatch.setattr(
+        run,
+        "run_benchmark_subprocess",
+        lambda *, backend, **_kwargs: attempted.append(backend),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run.main(
+            [
+                "--backend",
+                "jax",
+                "--preset",
+                "gemma4_2b",
+                "--distribution",
+                "data_parallel",
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert attempted == []

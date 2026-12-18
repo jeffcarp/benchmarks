@@ -583,3 +583,18 @@ def test_run_inference_places_and_restores_on_virtual_jax_devices() -> None:
     subprocess.run(
         [sys.executable, "-c", _SAME_PROCESS_SCRIPT], env=env, check=True
     )
+
+
+def test_run_inference_preset_validation() -> None:
+    with pytest.raises(backend_utils.RunConfigError, match="Cannot specify"):
+        inference.run_inference(model_name="mlp", preset="gemma4_2b")
+    with pytest.raises(backend_utils.RunConfigError, match="distribution"):
+        inference.run_inference(
+            preset="gemma4_2b", distribution="data_parallel"
+        )
+    with pytest.raises(backend_utils.RunConfigError, match="steps_per_repeat"):
+        inference.run_inference(preset="gemma4_2b", steps_per_repeat=2)
+    with pytest.raises(backend_utils.RunConfigError, match="prompt_len"):
+        inference.run_inference(preset="gemma4_2b", prompt_len=0)
+    with pytest.raises(backend_utils.RunConfigError, match="decode_len"):
+        inference.run_inference(preset="gemma4_2b", decode_len=0)
