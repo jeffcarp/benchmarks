@@ -149,12 +149,29 @@ def supports_compile(backend: str) -> bool:
     return backends.get_adapter(backend).supports_compile
 
 
+def supports_causal_lm_compile(backend: str) -> bool:
+    return backends.get_adapter(backend).supports_causal_lm_compile
+
+
 def make_inference_step(
     model: object,
     backend: str,
     compile_mode: str,
 ) -> Callable[[object], object]:
     return backends.get_adapter(backend).make_inference_step(
+        model, compile_mode
+    )
+
+
+def make_causal_lm_steps(
+    model: object,
+    backend: str,
+    compile_mode: str,
+) -> tuple[
+    Callable[[object, object], object],
+    Callable[[object, object, object], object],
+]:
+    return backends.get_adapter(backend).make_causal_lm_steps(
         model, compile_mode
     )
 

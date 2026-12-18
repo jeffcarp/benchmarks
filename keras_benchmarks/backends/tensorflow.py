@@ -9,6 +9,7 @@ class TensorFlowAdapter(base.BackendAdapter):
     name = "tensorflow"
     distribution_name = "tensorflow"
     supports_compile = True
+    supports_causal_lm_compile = True
     # Other PyPI names that provide the `tensorflow` module.
     alternate_distribution_names = (
         "tensorflow-cpu",
@@ -107,4 +108,18 @@ class TensorFlowAdapter(base.BackendAdapter):
         return tf.function(
             lambda x: model(x, training=False),
             jit_compile=False,
+        )
+
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import tensorflow as tf
+
+        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
+        return (
+            tf.function(raw_prefill, jit_compile=False),
+            tf.function(raw_decode, jit_compile=False),
         )

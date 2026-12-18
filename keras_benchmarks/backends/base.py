@@ -48,6 +48,35 @@ def format_topology(mesh_shape: tuple[int, ...]) -> str:
     return "x".join(str(d) for d in dims)
 
 
+def _make_raw_causal_lm_steps(
+    model: object,
+) -> tuple[
+    Callable[[object, object], object],
+    Callable[[object, object, object], object],
+]:
+    import keras
+
+    ops = keras.ops
+
+    def _prefill(prompt_ids: object, cache: object) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(prompt_ids, cache, 0)
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    def _decode(
+        token_ids: object,
+        cache: object,
+        cache_update_index: object,
+    ) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(
+            token_ids, cache, cache_update_index
+        )
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    return _prefill, _decode
+
+
 class BackendAdapter:
     """Base adapter for backend-specific metadata, sync, and memory."""
 
@@ -63,6 +92,8 @@ class BackendAdapter:
     plugin_name: str | None = None
     # Whether the backend supports compiled execution mode.
     supports_compile: bool = False
+    # Whether the backend supports compiled execution for CausalLM steps.
+    supports_causal_lm_compile: bool = False
     # Names from SUPPORTED_DISTRIBUTIONS the backend can run.
     supported_distributions: tuple[str, ...] = ()
 
@@ -151,6 +182,40 @@ class BackendAdapter:
         if compile_mode == "eager":
             return self.make_eager_inference_step(model)
         return self.make_compiled_inference_step(model)
+
+    def make_eager_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        return _make_raw_causal_lm_steps(model)
+
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        raise ValueError(
+            f"compile_mode='compiled' is not supported for CausalLM on "
+            f"backend '{self.name}'."
+        )
+
+    def make_causal_lm_steps(
+        self, model: object, compile_mode: str
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        if compile_mode not in ("eager", "compiled"):
+            raise ValueError(
+                f"Unsupported compile_mode '{compile_mode}'. "
+                "Expected 'eager' or 'compiled'."
+            )
+        if compile_mode == "eager":
+            return self.make_eager_causal_lm_steps(model)
+        return self.make_compiled_causal_lm_steps(model)
 
     def check_distribution(self, distribution: str) -> None:
         if distribution not in SUPPORTED_DISTRIBUTIONS:
