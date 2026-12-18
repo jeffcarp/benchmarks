@@ -272,3 +272,40 @@ def test_tensorflow_compiled_step_uses_tf_function_without_xla(
     )
     assert tf_function_kwargs == [{"jit_compile": False}]
     assert step("x_in") == ("tf_out", "x_in", False)
+
+
+def test_make_causal_lm_steps_tensorflow_compiled(monkeypatch) -> None:
+    class _FakeLogits:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __getitem__(self, key: object) -> tuple[str, object, object]:
+            return ("slice", self.value, key)
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        argmax=lambda x, axis=-1: ("argmax", x, axis),
+        cast=lambda x, dtype: ("cast", x, dtype),
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    tf_kwargs: list[dict[str, object]] = []
+    fake_tf = types.ModuleType("tensorflow")
+
+    def fake_tf_fn(fn, **kwargs):
+        tf_kwargs.append(kwargs)
+        return fn
+
+    fake_tf.function = fake_tf_fn
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+
+    class FakeLM:
+        def call_with_cache(self, token_ids, cache, idx):
+            return _FakeLogits(token_ids), "h", ("cache", idx)
+
+    prefill, decode = backend_utils.make_causal_lm_steps(
+        FakeLM(), "tensorflow", "compiled"
+    )
+    assert tf_kwargs == [{"jit_compile": False}, {"jit_compile": False}]
+    assert prefill("p", "c")[1] == ("cache", 0)
+    assert decode("t", "c", 4)[1] == ("cache", 4)
