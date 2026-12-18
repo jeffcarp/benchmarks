@@ -103,3 +103,49 @@ class TorchAdapter(base.BackendAdapter):
                 return compiled_model(x, training=False)
 
         return _torch_compiled
+
+    def make_eager_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import torch
+
+        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
+
+        def _prefill(prompt_ids: object, cache: object) -> object:
+            with torch.no_grad():
+                return raw_prefill(prompt_ids, cache)
+
+        def _decode(
+            token_ids: object, cache: object, cache_update_index: object
+        ) -> object:
+            with torch.no_grad():
+                return raw_decode(token_ids, cache, cache_update_index)
+
+        return _prefill, _decode
+
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import torch
+
+        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
+        compiled_prefill = torch.compile(raw_prefill)
+        compiled_decode = torch.compile(raw_decode)
+
+        def _prefill(prompt_ids: object, cache: object) -> object:
+            with torch.no_grad():
+                return compiled_prefill(prompt_ids, cache)
+
+        def _decode(
+            token_ids: object, cache: object, cache_update_index: object
+        ) -> object:
+            with torch.no_grad():
+                return compiled_decode(token_ids, cache, cache_update_index)
+
+        return _prefill, _decode

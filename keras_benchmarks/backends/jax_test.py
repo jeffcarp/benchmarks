@@ -123,6 +123,65 @@ def test_jax_compiled_step_uses_stateless_call(monkeypatch) -> None:
     assert stateless_calls == [(["w1"], ["s1"], "x_in", False)]
 
 
+def test_make_causal_lm_steps_jax_compiled(monkeypatch) -> None:
+    class _FakeLogits:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __getitem__(self, key: object) -> tuple[str, object, object]:
+            return ("slice", self.value, key)
+
+    class _FakeStatelessScope:
+        def __init__(self, state_mapping=None):
+            self.state_mapping = state_mapping
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        argmax=lambda x, axis=-1: ("argmax", x, axis),
+        cast=lambda x, dtype: ("cast", x, dtype),
+    )
+    fake_keras.StatelessScope = _FakeStatelessScope
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    jit_calls = 0
+    fake_jax = types.ModuleType("jax")
+
+    def fake_jit(fn):
+        nonlocal jit_calls
+        jit_calls += 1
+        return fn
+
+    fake_jax.jit = fake_jit
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    cache_calls: list[tuple[object, object, object]] = []
+
+    class FakeLM:
+        trainable_variables = [types.SimpleNamespace(value="w")]
+        non_trainable_variables = [types.SimpleNamespace(value="s")]
+
+        def call_with_cache(self, token_ids, cache, idx):
+            cache_calls.append((token_ids, cache, idx))
+            return _FakeLogits(token_ids), "h", ("cache", idx)
+
+    prefill, decode = backend_utils.make_causal_lm_steps(
+        FakeLM(), "jax", "compiled"
+    )
+    assert jit_calls == 2
+    tok, cache = prefill("prompt", "empty")
+    assert cache == ("cache", 0)
+    assert tok[0] == "cast"
+    tok2, cache2 = decode(tok, cache, 5)
+    assert cache2 == ("cache", 5)
+    assert cache_calls == [("prompt", "empty", 0), (tok, cache, 5)]
+
+
 class _FakeJaxDevice:
     def __init__(self, platform, peak_bytes=None) -> None:
         self.platform = platform

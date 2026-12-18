@@ -159,6 +159,19 @@ def make_inference_step(
     )
 
 
+def make_causal_lm_steps(
+    model: object,
+    backend: str,
+    compile_mode: str,
+) -> tuple[
+    Callable[[object, object], object],
+    Callable[[object, object, object], object],
+]:
+    return backends.get_adapter(backend).make_causal_lm_steps(
+        model, compile_mode
+    )
+
+
 def check_distribution(backend: str, distribution: str) -> None:
     backends.get_adapter(backend).check_distribution(distribution)
 

@@ -222,3 +222,68 @@ def test_torch_output_device_does_not_load_keras(monkeypatch) -> None:
     assert [(name, d.type, d.index) for name, d in calls] == [
         ("cuda.synchronize", "cuda", 1),
     ]
+
+
+def test_make_causal_lm_steps_torch_eager_and_compiled(monkeypatch) -> None:
+    class _FakeLogits:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __getitem__(self, key: object) -> tuple[str, object, object]:
+            return ("slice", self.value, key)
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        argmax=lambda x, axis=-1: ("argmax", x, axis),
+        cast=lambda x, dtype: ("cast", x, dtype),
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    no_grad_depth = 0
+    torch_compiles = 0
+
+    class FakeNoGrad:
+        def __enter__(self):
+            nonlocal no_grad_depth
+            no_grad_depth += 1
+
+        def __exit__(self, *_args):
+            nonlocal no_grad_depth
+            no_grad_depth -= 1
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.no_grad = FakeNoGrad
+
+    def fake_torch_compile(fn):
+        nonlocal torch_compiles
+        torch_compiles += 1
+
+        def wrapped(*args):
+            assert no_grad_depth > 0
+            return fn(*args)
+
+        return wrapped
+
+    fake_torch.compile = fake_torch_compile
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    class FakeLM:
+        def call_with_cache(self, token_ids, cache, idx):
+            assert no_grad_depth > 0
+            return _FakeLogits(token_ids), "h", ("cache", idx)
+
+    prefill_e, decode_e = backend_utils.make_causal_lm_steps(
+        FakeLM(), "torch", "eager"
+    )
+    assert torch_compiles == 0
+    assert prefill_e("p", "c")[1] == ("cache", 0)
+    assert decode_e("t", "c", 1)[1] == ("cache", 1)
+    assert no_grad_depth == 0
+
+    prefill_c, decode_c = backend_utils.make_causal_lm_steps(
+        FakeLM(), "torch", "compiled"
+    )
+    assert torch_compiles == 2
+    assert prefill_c("p", "c")[1] == ("cache", 0)
+    assert decode_c("t", "c", 2)[1] == ("cache", 2)
+    assert no_grad_depth == 0

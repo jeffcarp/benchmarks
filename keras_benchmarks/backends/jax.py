@@ -144,3 +144,51 @@ class JaxAdapter(base.BackendAdapter):
             return y
 
         return lambda x: _jax_step(trainable_vars, non_trainable_vars, x)
+
+    def make_compiled_causal_lm_steps(
+        self, model: object
+    ) -> tuple[
+        Callable[[object, object], object],
+        Callable[[object, object, object], object],
+    ]:
+        import jax
+
+        import keras
+
+        trainable_vars = [v.value for v in model.trainable_variables]
+        non_trainable_vars = [v.value for v in model.non_trainable_variables]
+        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
+
+        def _state_mapping(
+            t_vars: list[object], nt_vars: list[object]
+        ) -> list[tuple[object, object]]:
+            return list(zip(model.trainable_variables, t_vars)) + list(
+                zip(model.non_trainable_variables, nt_vars)
+            )
+
+        @jax.jit
+        def _jax_prefill(t_vars, nt_vars, prompt_ids, cache):
+            with keras.StatelessScope(
+                state_mapping=_state_mapping(t_vars, nt_vars)
+            ):
+                return raw_prefill(prompt_ids, cache)
+
+        @jax.jit
+        def _jax_decode(t_vars, nt_vars, token_ids, cache, cache_update_index):
+            with keras.StatelessScope(
+                state_mapping=_state_mapping(t_vars, nt_vars)
+            ):
+                return raw_decode(token_ids, cache, cache_update_index)
+
+        return (
+            lambda prompt_ids, cache: _jax_prefill(
+                trainable_vars, non_trainable_vars, prompt_ids, cache
+            ),
+            lambda token_ids, cache, cache_update_index: _jax_decode(
+                trainable_vars,
+                non_trainable_vars,
+                token_ids,
+                cache,
+                cache_update_index,
+            ),
+        )

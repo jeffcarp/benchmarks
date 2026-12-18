@@ -192,3 +192,42 @@ def test_make_distribution_reports_a_device_listing_failure(
         backend_utils.RunConfigError, match="Unable to initialize backend 'tpu'"
     ):
         backend_utils.make_distribution("jax", "data_parallel")
+
+
+def test_make_causal_lm_steps_rejects_invalid_and_unsupported() -> None:
+    with pytest.raises(ValueError, match="Unsupported compile_mode"):
+        backend_utils.make_causal_lm_steps(object(), "jax", "invalid")
+
+    for backend in ("numpy", "openvino", "paddle"):
+        with pytest.raises(ValueError, match="not supported"):
+            backend_utils.make_causal_lm_steps(object(), backend, "compiled")
+
+
+def test_make_causal_lm_steps_default_eager(monkeypatch) -> None:
+    class _FakeLogits:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __getitem__(self, key: object) -> tuple[str, object, object]:
+            return ("slice", self.value, key)
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        argmax=lambda x, axis=-1: ("argmax", x, axis),
+        cast=lambda x, dtype: ("cast", x, dtype),
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    class FakeLM:
+        def call_with_cache(self, token_ids, cache, idx):
+            return _FakeLogits(token_ids), "h", ("cache", idx)
+
+    prefill, decode = backend_utils.make_causal_lm_steps(
+        FakeLM(), "numpy", "eager"
+    )
+    tok, cache = prefill("prompt", "empty")
+    assert tok[0] == "cast"
+    assert cache == ("cache", 0)
+    tok2, cache2 = decode(tok, cache, 3)
+    assert tok2[0] == "cast"
+    assert cache2 == ("cache", 3)
