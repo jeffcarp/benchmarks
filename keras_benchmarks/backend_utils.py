@@ -1,3 +1,4 @@
+import contextlib
 import os
 import pathlib
 import platform
@@ -5,6 +6,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
+from collections.abc import Iterator
 
 import keras_benchmarks
 from keras_benchmarks import backends
@@ -110,6 +112,23 @@ def get_host_peak_memory_gb() -> float | None:
     if sys.platform == "darwin":
         return round(max_rss / (1024**3), 4)
     return round((max_rss * 1024) / (1024**3), 4)
+
+
+@contextlib.contextmanager
+def dtype_policy_scope(precision: str) -> Iterator[None]:
+    """Set the global Keras dtype policy and restore it on exit."""
+    # Lazy import: importing keras initializes KERAS_BACKEND.
+    import keras
+
+    previous = keras.config.dtype_policy()
+    try:
+        keras.config.set_dtype_policy(precision)
+    except ValueError as exc:
+        raise RunConfigError(str(exc)) from exc
+    try:
+        yield
+    finally:
+        keras.config.set_dtype_policy(previous)
 
 
 def get_backend_version(backend: str) -> str:
