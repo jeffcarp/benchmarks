@@ -8,7 +8,6 @@ import statistics
 import sys
 import time
 import uuid
-from collections.abc import Iterator
 from datetime import datetime
 from datetime import timezone
 from typing import TYPE_CHECKING
@@ -17,6 +16,7 @@ import numpy as np
 
 from keras_benchmarks import backend_utils
 from keras_benchmarks import results
+from keras_benchmarks.workloads import causal_lm
 
 if TYPE_CHECKING:
     import keras
@@ -87,27 +87,11 @@ def _check_batch_splits(batch_size: int, distribution: object) -> None:
         )
 
 
-@contextlib.contextmanager
-def _dtype_policy_scope(precision: str) -> Iterator[None]:
-    """Set the global Keras dtype policy and restore it on exit."""
-    import keras
-
-    previous = keras.config.dtype_policy()
-    try:
-        keras.config.set_dtype_policy(precision)
-    except ValueError as exc:
-        raise backend_utils.RunConfigError(str(exc)) from exc
-    try:
-        yield
-    finally:
-        keras.config.set_dtype_policy(previous)
-
-
 def run_inference(
-    model_name: str = "mlp",
+    model_name: str | None = None,
     compile_mode: str | None = None,
     precision: str = "float32",
-    batch_size: int = 32,
+    batch_size: int | None = None,
     num_warmup_runs: int = 1,
     num_repeats: int = 5,
     steps_per_repeat: int | None = None,
@@ -115,7 +99,25 @@ def run_inference(
     min_repeat_ms: float = 200.0,
     distribution: str | None = None,
     num_devices: int | None = None,
+    preset: str | None = None,
+    prompt_len: int = 128,
+    decode_len: int = 128,
 ) -> results.BenchmarkResult:
+    if preset is not None and model_name is not None:
+        raise backend_utils.RunConfigError(
+            "Cannot specify both model_name and preset."
+        )
+    if num_devices is not None and distribution is None:
+        raise backend_utils.RunConfigError(
+            "num_devices needs a distribution. "
+            f"Received: num_devices={num_devices}"
+        )
+    if preset is not None and distribution is not None:
+        raise backend_utils.RunConfigError(
+            "distribution is not supported yet with preset."
+        )
+    if batch_size is None:
+        batch_size = 1 if preset is not None else 32
     if batch_size < 1:
         raise backend_utils.RunConfigError(
             f"batch_size must be >= 1. Received: batch_size={batch_size}"
@@ -129,6 +131,26 @@ def run_inference(
         raise backend_utils.RunConfigError(
             f"num_repeats must be >= 1. Received: num_repeats={num_repeats}"
         )
+    if preset is not None:
+        if steps_per_repeat is not None:
+            raise backend_utils.RunConfigError(
+                "steps_per_repeat cannot be used with preset; "
+                "use decode_len instead."
+            )
+        return causal_lm.run_preset_inference(
+            preset=preset,
+            compile_mode=compile_mode,
+            precision=precision,
+            batch_size=batch_size,
+            num_warmup_runs=num_warmup_runs,
+            num_repeats=num_repeats,
+            prompt_len=prompt_len,
+            decode_len=decode_len,
+            source=source,
+        )
+
+    if model_name is None:
+        model_name = "mlp"
     if steps_per_repeat is not None and steps_per_repeat < 1:
         raise backend_utils.RunConfigError(
             "steps_per_repeat must be >= 1. "
@@ -138,11 +160,6 @@ def run_inference(
         raise backend_utils.RunConfigError(
             "min_repeat_ms must be finite and > 0. "
             f"Received: min_repeat_ms={min_repeat_ms}"
-        )
-    if num_devices is not None and distribution is None:
-        raise backend_utils.RunConfigError(
-            "num_devices needs a distribution. "
-            f"Received: num_devices={num_devices}"
         )
 
     import keras
@@ -178,7 +195,7 @@ def run_inference(
 
     # Old Keras 3 releases have no `config.dtype_policy`, so a distributed run
     # must hit the version error first.
-    with _dtype_policy_scope(precision), scope:
+    with backend_utils.dtype_policy_scope(precision), scope:
         input_dtype = keras.config.dtype_policy().compute_dtype
         model, input_shape, task = build_model(model_name)
         if dist is None:
@@ -280,9 +297,32 @@ def _positive_int(value: str) -> int:
 def add_inference_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
-        default="mlp",
+        default=None,
         choices=SUPPORTED_MODELS,
-        help="Model architecture to benchmark (default: mlp).",
+        help=(
+            "Model architecture to benchmark "
+            "(default: mlp, unless --preset is set)."
+        ),
+    )
+    parser.add_argument(
+        "--preset",
+        default=None,
+        help=(
+            "Built-in KerasHub CausalLM preset name (e.g., gemma3_1b, "
+            "qwen3_0.6b_en) to benchmark with load_weights=False."
+        ),
+    )
+    parser.add_argument(
+        "--prompt-len",
+        type=int,
+        default=128,
+        help="Prompt length in tokens for --preset benchmarks (default: 128).",
+    )
+    parser.add_argument(
+        "--decode-len",
+        type=int,
+        default=128,
+        help="Tokens to decode for --preset benchmarks (default: 128).",
     )
     parser.add_argument(
         "--compile-mode",
@@ -301,10 +341,10 @@ def add_inference_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=32,
+        default=None,
         help=(
             "Global batch size, split across devices with --distribution "
-            "(default: 32)."
+            "(default: 32 for --model, 1 for --preset)."
         ),
     )
     parser.add_argument(
@@ -379,6 +419,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.preset is not None and args.model is not None:
+        parser.error("Cannot specify both --model and --preset.")
+    if args.preset is not None and args.distribution is not None:
+        parser.error("--distribution is not supported yet with --preset.")
     try:
         result = run_inference(
             model_name=args.model,
@@ -392,6 +436,9 @@ def main(argv: list[str] | None = None) -> int:
             source=args.source,
             distribution=args.distribution,
             num_devices=args.num_devices,
+            preset=args.preset,
+            prompt_len=args.prompt_len,
+            decode_len=args.decode_len,
         )
     except backend_utils.RunConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
