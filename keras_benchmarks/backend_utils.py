@@ -449,6 +449,12 @@ class TorchAdapter(BackendAdapter):
 
         if isinstance(output, torch.Tensor):
             return output.device
+        if (
+            isinstance(output, (tuple, list))
+            and output
+            and isinstance(output[0], torch.Tensor)
+        ):
+            return output[0].device
         try:
             import keras
 
@@ -508,6 +514,11 @@ class TorchAdapter(BackendAdapter):
             device = self._device()
             if device.type == "cuda":
                 peak_bytes = torch.cuda.max_memory_allocated(device)
+                return round(peak_bytes / (1024**3), 4)
+            if device.type == "mps" and hasattr(
+                torch.mps, "driver_allocated_memory"
+            ):
+                peak_bytes = torch.mps.driver_allocated_memory()
                 return round(peak_bytes / (1024**3), 4)
         except Exception:
             pass
