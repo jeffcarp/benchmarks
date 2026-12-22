@@ -51,7 +51,7 @@ class TorchAdapter(base.BackendAdapter):
             if device.type == "mps":
                 return {
                     "accelerator": "GPU",
-                    "device_name": base._get_cpu_name(),
+                    "device_name": base.get_cpu_name(),
                     "num_chips": 1,
                     "topology": "1x1",
                 }

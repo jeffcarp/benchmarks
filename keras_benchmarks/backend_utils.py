@@ -127,7 +127,7 @@ def get_hardware_metadata(backend: str) -> dict[str, object]:
 
     return {
         "accelerator": "CPU",
-        "device_name": base._get_cpu_name(),
+        "device_name": base.get_cpu_name(),
         "num_chips": 1,
         "topology": "1x1",
     }

@@ -20,7 +20,7 @@ def get_package_version(package_name: str) -> str | None:
         return None
 
 
-def _get_cpu_name() -> str:
+def get_cpu_name() -> str:
     if platform.system() == "Darwin":
         try:
             output = subprocess.check_output(
@@ -214,7 +214,7 @@ class BackendAdapter:
         return {
             "accelerator": accelerator,
             "device_name": (
-                _get_cpu_name() if accelerator == "CPU" else accelerator
+                get_cpu_name() if accelerator == "CPU" else accelerator
             ),
             "num_chips": int(mesh.devices.size),
             "topology": format_topology(mesh.shape),

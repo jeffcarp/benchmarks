@@ -74,7 +74,7 @@ def test_mlx_hardware_metadata_linux_gpu(monkeypatch) -> None:
 
 def test_mlx_hardware_metadata_linux_cpu_fallback(monkeypatch) -> None:
     monkeypatch.setattr(platform, "system", lambda: "Linux")
-    monkeypatch.setattr(base, "_get_cpu_name", lambda: "AMD EPYC")
+    monkeypatch.setattr(base, "get_cpu_name", lambda: "AMD EPYC")
     _install_fake_mlx(monkeypatch, is_gpu=False)
 
     assert backend_utils.get_hardware_metadata("mlx") == {

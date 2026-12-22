@@ -172,7 +172,7 @@ def test_jax_distribution_metadata_comes_from_the_mesh(
 
 
 def test_jax_distribution_metadata_on_cpu(monkeypatch) -> None:
-    monkeypatch.setattr(base, "_get_cpu_name", lambda: "AMD EPYC")
+    monkeypatch.setattr(base, "get_cpu_name", lambda: "AMD EPYC")
     dist = _fake_jax_distribution([_FakeJaxDevice("cpu")] * 2, (2,))
 
     assert backend_utils.get_distribution_metadata("jax", dist) == {

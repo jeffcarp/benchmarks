@@ -68,7 +68,7 @@ def test_macos_chip_name_via_sysctl(monkeypatch) -> None:
             else ""
         ),
     )
-    assert base._get_cpu_name() == "Apple M4"
+    assert base.get_cpu_name() == "Apple M4"
     hw = backend_utils.get_hardware_metadata("numpy")
     assert hw["accelerator"] == "CPU"
     assert hw["device_name"] == "Apple M4"
