@@ -125,16 +125,34 @@ def test_torch_sync_uses_the_output_device(monkeypatch) -> None:
     ]
 
 
-def test_torch_mps_peak_memory_and_tuple_sync(monkeypatch) -> None:
-    calls = _install_fake_torch(monkeypatch, "mps", mps=True)
+def test_torch_mps_peak_memory(monkeypatch) -> None:
+    _install_fake_torch(monkeypatch, "mps", mps=True)
     peak_bytes = int(2.5 * (1024**3))
     sys.modules["torch"].mps.driver_allocated_memory = lambda: peak_bytes
 
     assert backend_utils.get_device_peak_memory_gb("torch") == 2.5
-    backend_utils.sync_backend(
-        "torch", (_FakeTensor(_torch_device("mps")), "cache")
-    )
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        (_FakeTensor(_torch_device("mps")), "cache"),
+        ["meta", _FakeTensor(_torch_device("mps"))],
+        {"logits": (None, _FakeTensor(_torch_device("mps")))},
+    ],
+)
+def test_torch_sync_walks_nested_outputs(monkeypatch, output) -> None:
+    calls = _install_fake_torch(monkeypatch, "cpu", mps=True)
+
+    backend_utils.sync_backend("torch", output)
     assert calls == [("mps.synchronize",)]
+
+
+def test_torch_sync_ignores_non_tensor_containers(monkeypatch) -> None:
+    calls = _install_fake_torch(monkeypatch, "cpu", mps=True)
+
+    backend_utils.sync_backend("torch", ({}, ["not-a-tensor"]))
+    assert calls == []
 
 
 def test_torch_device_follows_each_call(monkeypatch) -> None:
