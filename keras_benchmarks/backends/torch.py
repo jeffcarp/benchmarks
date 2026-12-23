@@ -3,6 +3,22 @@ from collections.abc import Callable
 from keras_benchmarks.backends import base
 
 
+def _first_tensor_device(output: object, tensor_type: type) -> object | None:
+    if isinstance(output, tensor_type):
+        return output.device
+    if isinstance(output, (tuple, list)):
+        items = output
+    elif isinstance(output, dict):
+        items = output.values()
+    else:
+        return None
+    for item in items:
+        device = _first_tensor_device(item, tensor_type)
+        if device is not None:
+            return device
+    return None
+
+
 class TorchAdapter(base.BackendAdapter):
     """Backend adapter for PyTorch."""
 
@@ -14,8 +30,9 @@ class TorchAdapter(base.BackendAdapter):
     def _device(output: object = None) -> object:
         import torch
 
-        if isinstance(output, torch.Tensor):
-            return output.device
+        device = _first_tensor_device(output, torch.Tensor)
+        if device is not None:
+            return device
         try:
             import keras
 
@@ -75,6 +92,13 @@ class TorchAdapter(base.BackendAdapter):
             device = self._device()
             if device.type == "cuda":
                 peak_bytes = torch.cuda.max_memory_allocated(device)
+                return round(peak_bytes / (1024**3), 4)
+            if device.type == "mps" and hasattr(
+                torch.mps, "driver_allocated_memory"
+            ):
+                # Reports current MPS pool size, so do not call empty_cache()
+                # before reading it.
+                peak_bytes = torch.mps.driver_allocated_memory()
                 return round(peak_bytes / (1024**3), 4)
         except Exception:
             pass
