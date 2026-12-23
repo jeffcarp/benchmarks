@@ -111,7 +111,7 @@ def test_run_default_compile_mode_picks_per_backend(
     assert calls == [
         ("inference", "jax", "compiled", None),
         ("inference", "numpy", "eager", None),
-        ("inference", "openvino", "eager", None),
+        ("inference", "openvino", "compiled", None),
         ("inference", "paddle", "eager", None),
     ]
 
@@ -140,9 +140,9 @@ def test_run_rejects_explicit_compiled_for_non_compilable_backends(
         ]
     )
     assert exit_code == 1
-    assert calls == [("jax", "compiled")]
+    assert calls == [("jax", "compiled"), ("openvino", "compiled")]
     stderr = capsys.readouterr().err
-    for backend in ("numpy", "openvino", "paddle"):
+    for backend in ("numpy", "paddle"):
         assert f"'{backend}'" in stderr
 
 

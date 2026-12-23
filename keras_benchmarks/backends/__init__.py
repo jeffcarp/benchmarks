@@ -1,6 +1,7 @@
 from keras_benchmarks.backends import base
 from keras_benchmarks.backends import jax
 from keras_benchmarks.backends import mlx
+from keras_benchmarks.backends import openvino
 from keras_benchmarks.backends import tensorflow
 from keras_benchmarks.backends import torch
 
@@ -9,11 +10,7 @@ _ADAPTERS: dict[str, base.BackendAdapter] = {
     "tensorflow": tensorflow.TensorFlowAdapter(),
     "torch": torch.TorchAdapter(),
     "mlx": mlx.MlxAdapter(),
-    "openvino": base.BackendAdapter(
-        name="openvino",
-        alternate_distribution_names=("openvino-nightly",),
-        plugin_name="keras-openvino",
-    ),
+    "openvino": openvino.OpenVINOAdapter(),
     "paddle": base.BackendAdapter(
         name="paddle",
         distribution_name="paddlepaddle",

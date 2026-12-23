@@ -118,9 +118,9 @@ def test_backend_adapter_dispatch(monkeypatch) -> None:
 
 
 def test_supports_compile() -> None:
-    for backend in ("jax", "tensorflow", "torch", "mlx"):
+    for backend in ("jax", "tensorflow", "torch", "mlx", "openvino"):
         assert backend_utils.supports_compile(backend) is True
-    for backend in ("numpy", "openvino", "paddle", "unknown_be"):
+    for backend in ("numpy", "paddle", "unknown_be"):
         assert backend_utils.supports_compile(backend) is False
 
 
@@ -128,7 +128,7 @@ def test_make_inference_step_rejects_invalid_and_unsupported() -> None:
     with pytest.raises(ValueError, match="Unsupported compile_mode"):
         backend_utils.make_inference_step(object(), "jax", "invalid")
 
-    for backend in ("numpy", "openvino", "paddle"):
+    for backend in ("numpy", "paddle"):
         with pytest.raises(ValueError, match="not supported"):
             backend_utils.make_inference_step(object(), backend, "compiled")
 
