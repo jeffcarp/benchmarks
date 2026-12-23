@@ -8,6 +8,7 @@ import statistics
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import datetime
 from datetime import timezone
 from typing import TYPE_CHECKING
@@ -86,6 +87,22 @@ def _check_batch_splits(batch_size: int, distribution: object) -> None:
         )
 
 
+@contextlib.contextmanager
+def _dtype_policy_scope(precision: str) -> Iterator[None]:
+    """Set the global Keras dtype policy and restore it on exit."""
+    import keras
+
+    previous = keras.config.dtype_policy()
+    try:
+        keras.config.set_dtype_policy(precision)
+    except ValueError as exc:
+        raise backend_utils.RunConfigError(str(exc)) from exc
+    try:
+        yield
+    finally:
+        keras.config.set_dtype_policy(previous)
+
+
 def run_inference(
     model_name: str = "mlp",
     compile_mode: str | None = None,
@@ -159,15 +176,10 @@ def run_inference(
         # unset again on exit.
         scope = dist.scope()
 
-    # Old Keras 3 releases have no `set_dtype_policy`, so a distributed run
+    # Old Keras 3 releases have no `config.dtype_policy`, so a distributed run
     # must hit the version error first.
-    try:
-        keras.config.set_dtype_policy(precision)
-    except ValueError as exc:
-        raise backend_utils.RunConfigError(str(exc)) from exc
-    input_dtype = keras.config.dtype_policy().compute_dtype
-
-    with scope:
+    with _dtype_policy_scope(precision), scope:
+        input_dtype = keras.config.dtype_policy().compute_dtype
         model, input_shape, task = build_model(model_name)
         if dist is None:
             # An int seed keeps Keras from creating its global seed generator

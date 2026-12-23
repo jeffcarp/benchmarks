@@ -400,6 +400,43 @@ def test_run_inference_reports_an_invalid_precision(monkeypatch) -> None:
         inference.run_inference(precision="float33")
 
 
+@pytest.mark.parametrize("build_fails", [False, True])
+def test_run_inference_restores_the_dtype_policy(
+    monkeypatch, build_fails
+) -> None:
+    _fake_run(monkeypatch, step_seconds=0.01)
+    config = sys.modules["keras"].config
+    previous = types.SimpleNamespace(compute_dtype="float32")
+    active = {"policy": previous}
+    monkeypatch.setattr(config, "dtype_policy", lambda: active["policy"])
+
+    def set_dtype_policy(policy: object) -> None:
+        if isinstance(policy, str):
+            policy = types.SimpleNamespace(compute_dtype=policy)
+        active["policy"] = policy
+
+    monkeypatch.setattr(config, "set_dtype_policy", set_dtype_policy)
+    built_with: list[str] = []
+    error = ValueError("build failed")
+
+    def build_model(_name: str) -> tuple[object, tuple[int, ...], str]:
+        built_with.append(active["policy"].compute_dtype)
+        if build_fails:
+            raise error
+        return object(), (4,), "forward_pass"
+
+    monkeypatch.setattr(inference, "build_model", build_model)
+
+    if build_fails:
+        with pytest.raises(ValueError) as exc_info:
+            inference.run_inference(precision="bfloat16", steps_per_repeat=1)
+        assert exc_info.value is error
+    else:
+        inference.run_inference(precision="bfloat16", steps_per_repeat=1)
+    assert built_with == ["bfloat16"]
+    assert active["policy"] is previous
+
+
 def test_run_inference_checks_distribution_support_before_the_precision(
     monkeypatch,
 ) -> None:
