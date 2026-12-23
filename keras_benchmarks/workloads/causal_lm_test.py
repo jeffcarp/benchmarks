@@ -6,31 +6,17 @@ import pytest
 from keras_benchmarks.workloads import causal_lm
 
 
-@pytest.mark.parametrize(
-    ("preset", "expected"),
-    [
-        ("gemma3_270m", "gemma3_270m"),
-        ("kaggle://keras/gemma4/keras/gemma4_2b/2", "gemma4_2b"),
-        ("hf://google/gemma-4-E2B", "gemma-4-E2B"),
-        ("/tmp/presets/custom_gemma/", "custom_gemma"),
-        ("   ", "unknown"),
-    ],
-)
-def test_derive_model_name(preset: str, expected: str) -> None:
-    assert causal_lm.derive_model_name(preset) == expected
-
-
-def test_resolve_causal_lm_class_skips_assistant() -> None:
+def test_resolve_causal_lm_class_skips_and_rejects_assistants() -> None:
     class CausalLM:
         presets = {}
 
-    class Gemma4CausalLM(CausalLM):
-        presets = {"gemma4_2b": {}}
+    class Gemma4AssistantCausalLM(CausalLM):
+        presets = {"gemma4_2b": {}, "gemma4_2b_assistant": {}}
 
         def call_with_cache(self):
             return None
 
-    class Gemma4AssistantCausalLM(CausalLM):
+    class Gemma4CausalLM(CausalLM):
         presets = {"gemma4_2b": {}, "gemma4_2b_assistant": {}}
 
         def call_with_cache(self):
@@ -43,11 +29,94 @@ def test_resolve_causal_lm_class_skips_assistant() -> None:
         causal_lm.resolve_causal_lm_class(fake_hub, "gemma4_2b")
         is Gemma4CausalLM
     )
-    assert (
+    with pytest.raises(ValueError, match="Assistant preset"):
         causal_lm.resolve_causal_lm_class(fake_hub, "gemma4_2b_assistant")
-        is Gemma4AssistantCausalLM
+    with pytest.raises(ValueError, match="Unknown built-in"):
+        causal_lm.resolve_causal_lm_class(fake_hub, "unknown")
+
+
+def test_resolve_causal_lm_class_prefers_most_specific_subclass() -> None:
+    class CausalLM:
+        presets = {}
+
+    class MistralCausalLM(CausalLM):
+        presets = {"mistral_small_3": {}}
+
+        def call_with_cache(self):
+            return None
+
+    class Mistral3CausalLM(MistralCausalLM):
+        presets = {"mistral_small_3": {}}
+
+    fake_hub = types.SimpleNamespace(
+        models=types.SimpleNamespace(CausalLM=CausalLM)
     )
-    assert causal_lm.resolve_causal_lm_class(fake_hub, "unknown") is CausalLM
+    assert (
+        causal_lm.resolve_causal_lm_class(fake_hub, "mistral_small_3")
+        is Mistral3CausalLM
+    )
+
+
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "",
+        "   ",
+        "kaggle://keras/gemma4/keras/gemma4_2b/2",
+        "hf://google/gemma-4-E2B",
+        "/tmp/presets/custom_gemma",
+        "presets\\custom_gemma",
+    ],
+)
+def test_resolve_causal_lm_class_rejects_uris_paths_and_blank(
+    preset: str,
+) -> None:
+    fake_hub = types.SimpleNamespace(
+        models=types.SimpleNamespace(CausalLM=type("CausalLM", (), {}))
+    )
+    with pytest.raises(ValueError, match="built-in KerasHub"):
+        causal_lm.resolve_causal_lm_class(fake_hub, preset)
+
+
+def test_resolve_and_allocate_reject_unsupported_vision_models(
+    monkeypatch,
+) -> None:
+    class CausalLM:
+        presets = {}
+
+    class Qwen3VLCausalLM(CausalLM):
+        presets = {"qwen3_vl_2b": {}}
+
+        def call_with_cache(self, token_ids, cache, cache_update_index):
+            return None
+
+    class PaliGemmaCausalLM(CausalLM):
+        presets = {"paligemma_3b_mix_224": {}}
+
+        def call_with_cache(self, token_ids, cache, cache_update_index):
+            return None
+
+    class BLIP2CausalLM(CausalLM):
+        presets = {"blip2_opt_2.7b": {}}
+
+        def call_with_cache(self, token_ids, cache, cache_update_index):
+            return None
+
+    fake_hub = types.SimpleNamespace(
+        models=types.SimpleNamespace(CausalLM=CausalLM)
+    )
+    for preset in ("qwen3_vl_2b", "paligemma_3b_mix_224", "blip2_opt_2.7b"):
+        with pytest.raises(ValueError, match="multimodal/vision"):
+            causal_lm.resolve_causal_lm_class(fake_hub, preset)
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        zeros=lambda shape, dtype="float32": ("zeros", tuple(shape), dtype)
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+    for cls in (Qwen3VLCausalLM, PaliGemmaCausalLM, BLIP2CausalLM):
+        with pytest.raises(ValueError, match="multimodal/vision"):
+            causal_lm.allocate_empty_cache(cls(), 1, 8)
 
 
 def test_load_preset_model_requires_keras_hub(monkeypatch) -> None:
@@ -167,6 +236,18 @@ def test_allocate_empty_cache_rejects_unsupported_model(monkeypatch) -> None:
     with pytest.raises(ValueError, match="Could not capture empty cache"):
         causal_lm.allocate_empty_cache(NoCallLM(), 1, 8)
 
+    class ExtraRequiredArgLM:
+        def call_with_cache(
+            self, token_ids, cache, cache_update_index, img_embeddings
+        ):
+            return None
+
+        def _build_cache(self, _token_ids):
+            return None, None
+
+    with pytest.raises(ValueError, match="requires extra inputs"):
+        causal_lm.allocate_empty_cache(ExtraRequiredArgLM(), 1, 8)
+
 
 def test_allocate_empty_cache_with_real_keras_hub_models() -> None:
     keras_hub = pytest.importorskip("keras_hub")
@@ -230,3 +311,28 @@ def test_build_prompt_ids_shape_and_range(monkeypatch) -> None:
     assert captured["dtype"] == "int32"
     assert int(out.min()) >= 1
     assert int(out.max()) < 128
+
+    alt_model = types.SimpleNamespace(
+        backbone=types.SimpleNamespace(vocab_size=32)
+    )
+    alt_out = causal_lm.build_prompt_ids(alt_model, batch_size=2, prompt_len=8)
+    assert alt_out.shape == (2, 8)
+    assert int(alt_out.max()) < 32
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        types.SimpleNamespace(backbone=None),
+        types.SimpleNamespace(backbone=types.SimpleNamespace()),
+        types.SimpleNamespace(
+            backbone=types.SimpleNamespace(vocabulary_size=1)
+        ),
+    ],
+)
+def test_build_prompt_ids_rejects_missing_or_invalid_vocab_size(
+    monkeypatch, model
+) -> None:
+    monkeypatch.setitem(sys.modules, "keras", types.ModuleType("keras"))
+    with pytest.raises(ValueError, match="vocabulary size"):
+        causal_lm.build_prompt_ids(model, batch_size=1, prompt_len=4)

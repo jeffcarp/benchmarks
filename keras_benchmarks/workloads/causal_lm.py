@@ -1,10 +1,24 @@
 """KerasHub CausalLM preset loading and KV-cache helpers."""
 
 import inspect
-import pathlib
 import unittest.mock
 
 import numpy as np
+
+# Vision/audio-only CausalLM classes whose KV caches either include visual
+# tokens or bypass call_with_cache() inside _build_cache().
+_UNSUPPORTED_MULTIMODAL_CLASSES = frozenset(
+    {
+        "BLIP2CausalLM",
+        "PARSeqCausalLM",
+        "PaliGemmaCausalLM",
+        "Qwen2VLCausalLM",
+        "Qwen2_5VLCausalLM",
+        "Qwen3ASRCausalLM",
+        "Qwen3VLCausalLM",
+        "SmolVLM2CausalLM",
+    }
+)
 
 
 class _CacheCaptured(Exception):
@@ -12,25 +26,30 @@ class _CacheCaptured(Exception):
         self.cache = cache
 
 
-def derive_model_name(preset: str) -> str:
-    """Derive a compact model identifier from a KerasHub preset string."""
-    cleaned = preset.strip().rstrip("/")
-    if not cleaned:
-        return "unknown"
-    if "://" in cleaned:
-        parts = [p for p in cleaned.split("://", 1)[1].split("/") if p]
-        if len(parts) >= 2 and parts[-1].isdigit():
-            return parts[-2]
-        return parts[-1] if parts else cleaned
-    if "/" in cleaned or "\\" in cleaned:
-        return pathlib.Path(cleaned).name or cleaned
-    return cleaned
+def _check_supported_causal_lm_class(cls: type) -> None:
+    for base in cls.__mro__:
+        if base.__name__ in _UNSUPPORTED_MULTIMODAL_CLASSES:
+            raise ValueError(
+                f"{cls.__name__} is a multimodal/vision model and is not "
+                "supported yet for text-only CausalLM benchmarking."
+            )
 
 
 def resolve_causal_lm_class(keras_hub: object, preset: str) -> type:
-    """Resolve the concrete CausalLM class for `preset`, avoiding assistants."""
+    """Resolve the concrete CausalLM class for a built-in KerasHub preset."""
+    cleaned = preset.strip()
+    if not cleaned or "://" in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError(
+            f"Unsupported preset '{preset}'. Only canonical built-in KerasHub "
+            "preset names (e.g., 'gemma3_1b', 'qwen3_0.6b_en') are supported "
+            "(URIs and local paths are not supported yet)."
+        )
+    if cleaned.endswith("_assistant"):
+        raise ValueError(
+            f"Assistant preset '{cleaned}' cannot be benchmarked standalone."
+        )
+
     base_cls = keras_hub.models.CausalLM
-    is_assistant = preset.endswith("_assistant")
     seen: set[type] = set()
     matches: list[type] = []
     stack = list(base_cls.__subclasses__())
@@ -40,16 +59,27 @@ def resolve_causal_lm_class(keras_hub: object, preset: str) -> type:
             continue
         seen.add(cls)
         stack.extend(cls.__subclasses__())
-        presets = getattr(cls, "presets", None) or {}
-        if preset not in presets:
+        if cls.__name__.endswith("AssistantCausalLM"):
             continue
-        if not is_assistant and cls.__name__.endswith("AssistantCausalLM"):
+        if not hasattr(cls, "call_with_cache"):
             continue
-        if hasattr(cls, "call_with_cache"):
+        if cleaned in (getattr(cls, "presets", None) or {}):
             matches.append(cls)
-    if len(matches) == 1:
-        return matches[0]
-    return base_cls
+
+    leaf_matches = [
+        cls
+        for cls in matches
+        if not any(
+            other is not cls and issubclass(other, cls) for other in matches
+        )
+    ]
+    if len(leaf_matches) != 1:
+        raise ValueError(
+            f"Unknown built-in KerasHub CausalLM preset '{cleaned}'."
+        )
+
+    _check_supported_causal_lm_class(leaf_matches[0])
+    return leaf_matches[0]
 
 
 def load_preset_model(preset: str, precision: str) -> object:
@@ -63,9 +93,10 @@ def load_preset_model(preset: str, precision: str) -> object:
             "Install it with `uv pip install keras-hub`."
         ) from exc
 
-    task_cls = resolve_causal_lm_class(keras_hub, preset)
+    cleaned = preset.strip()
+    task_cls = resolve_causal_lm_class(keras_hub, cleaned)
     return task_cls.from_preset(
-        preset,
+        cleaned,
         load_weights=False,
         preprocessor=None,
         dtype=precision,
@@ -83,10 +114,32 @@ def allocate_empty_cache(
     # Lazy import: importing keras initializes KERAS_BACKEND.
     import keras
 
+    _check_supported_causal_lm_class(type(model))
     build_cache = getattr(model, "_build_cache", None)
     if build_cache is None:
         raise ValueError(
             f"{type(model).__name__} does not define _build_cache()."
+        )
+    call_with_cache = getattr(model, "call_with_cache", None)
+    if call_with_cache is None:
+        raise ValueError(
+            f"{type(model).__name__} does not define call_with_cache()."
+        )
+
+    positional_kinds = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+    required_cwc_args = [
+        param
+        for param in inspect.signature(call_with_cache).parameters.values()
+        if param.default is inspect.Parameter.empty
+        and param.kind in positional_kinds
+    ]
+    if len(required_cwc_args) > 3:
+        raise ValueError(
+            f"{type(model).__name__}.call_with_cache() requires extra inputs "
+            "and is not supported yet for text-only CausalLM benchmarking."
         )
 
     def _capture_cache(_self, *args, **kwargs):
@@ -98,10 +151,6 @@ def allocate_empty_cache(
             f"Unexpected call_with_cache arguments on {type(model).__name__}."
         )
 
-    positional_kinds = (
-        inspect.Parameter.POSITIONAL_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    )
     params = list(inspect.signature(build_cache).parameters.values())
     dummy_tokens = keras.ops.zeros((batch_size, max_length), dtype="int32")
     call_args: list[object] = [dummy_tokens]
@@ -111,6 +160,7 @@ def allocate_empty_cache(
             and param.kind in positional_kinds
         ):
             call_args.append(None)
+
     try:
         with unittest.mock.patch.object(
             type(model), "call_with_cache", _capture_cache
@@ -118,6 +168,13 @@ def allocate_empty_cache(
             build_cache(*call_args)
     except _CacheCaptured as captured:
         return captured.cache
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            f"{type(model).__name__} is not supported for text-only CausalLM "
+            f"KV-cache allocation: {exc}"
+        ) from exc
 
     raise ValueError(
         f"Could not capture empty cache from "
@@ -131,12 +188,15 @@ def build_prompt_ids(model: object, batch_size: int, prompt_len: int) -> object:
     import keras
 
     backbone = getattr(model, "backbone", None)
-    vocab_size = (
-        getattr(backbone, "vocabulary_size", None)
-        or getattr(backbone, "vocab_size", None)
-        or 32000
-    )
-    max_token = max(2, int(vocab_size))
+    vocab_size = getattr(backbone, "vocabulary_size", None)
+    if vocab_size is None:
+        vocab_size = getattr(backbone, "vocab_size", None)
+    if vocab_size is None or int(vocab_size) < 2:
+        raise ValueError(
+            f"Could not determine a valid vocabulary size for "
+            f"{type(model).__name__} (got {vocab_size!r})."
+        )
+    max_token = int(vocab_size)
     rng = np.random.default_rng(0)
     tokens = rng.integers(
         1, max_token, size=(batch_size, prompt_len), dtype=np.int32
