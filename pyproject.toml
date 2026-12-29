@@ -33,6 +33,9 @@ test = [
     "jax",
     "keras-hub",
     "scipy",
+    # TODO: Drop once TensorFlow releases
+    # https://github.com/tensorflow/tensorflow/pull/131183.
+    "numpy<2.6",
 ]
 dev = [
     "keras-benchmarks[test]",
