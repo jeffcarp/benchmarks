@@ -123,63 +123,97 @@ def test_jax_compiled_step_uses_stateless_call(monkeypatch) -> None:
     assert stateless_calls == [(["w1"], ["s1"], "x_in", False)]
 
 
-def test_make_causal_lm_steps_jax_compiled(monkeypatch) -> None:
-    class _FakeLogits:
-        def __init__(self, value: object) -> None:
-            self.value = value
-
-        def __getitem__(self, key: object) -> tuple[str, object, object]:
-            return ("slice", self.value, key)
+def test_make_step_jax_compiled_passes_state_mapping_and_donates(
+    monkeypatch,
+) -> None:
+    active_mappings: list[list[tuple[object, object]]] = []
+    seen_inside_fn: list[list[tuple[object, object]] | None] = []
+    current_mapping: list[list[tuple[object, object]] | None] = [None]
 
     class _FakeStatelessScope:
         def __init__(self, state_mapping=None):
             self.state_mapping = state_mapping
 
         def __enter__(self):
+            current_mapping[0] = self.state_mapping
+            active_mappings.append(self.state_mapping)
             return self
 
         def __exit__(self, *_args):
+            current_mapping[0] = None
             return None
 
     fake_keras = types.ModuleType("keras")
-    fake_keras.ops = types.SimpleNamespace(
-        argmax=lambda x, axis=-1: ("argmax", x, axis),
-        cast=lambda x, dtype: ("cast", x, dtype),
-    )
     fake_keras.StatelessScope = _FakeStatelessScope
     monkeypatch.setitem(sys.modules, "keras", fake_keras)
 
-    jit_calls = 0
+    jit_kwargs_seen: list[dict[str, object]] = []
     fake_jax = types.ModuleType("jax")
 
-    def fake_jit(fn):
-        nonlocal jit_calls
-        jit_calls += 1
+    def fake_jit(fn, **kwargs):
+        jit_kwargs_seen.append(kwargs)
         return fn
 
     fake_jax.jit = fake_jit
     monkeypatch.setitem(sys.modules, "jax", fake_jax)
 
-    cache_calls: list[tuple[object, object, object]] = []
+    t_var = types.SimpleNamespace(value="w_val")
+    nt_var = types.SimpleNamespace(value="s_val")
 
-    class FakeLM:
-        trainable_variables = [types.SimpleNamespace(value="w")]
-        non_trainable_variables = [types.SimpleNamespace(value="s")]
+    class FakeModel:
+        trainable_variables = [t_var]
+        non_trainable_variables = [nt_var]
 
-        def call_with_cache(self, token_ids, cache, idx):
-            cache_calls.append((token_ids, cache, idx))
-            return _FakeLogits(token_ids), "h", ("cache", idx)
+    def fn(x, cache):
+        seen_inside_fn.append(current_mapping[0])
+        return ("out", x, cache)
 
-    prefill, decode = backend_utils.make_causal_lm_steps(
-        FakeLM(), "jax", "compiled"
+    step = backend_utils.make_step(
+        FakeModel(), fn, "jax", "compiled", donate_argnums=(1,)
     )
-    assert jit_calls == 2
-    tok, cache = prefill("prompt", "empty")
-    assert cache == ("cache", 0)
-    assert tok[0] == "cast"
-    tok2, cache2 = decode(tok, cache, 5)
-    assert cache2 == ("cache", 5)
-    assert cache_calls == [("prompt", "empty", 0), (tok, cache, 5)]
+    assert jit_kwargs_seen == [{"donate_argnums": (3,)}]
+    assert step("x_in", "c_in") == ("out", "x_in", "c_in")
+    expected_mapping = [(t_var, "w_val"), (nt_var, "s_val")]
+    assert active_mappings == [expected_mapping]
+    assert seen_inside_fn == [expected_mapping]
+    assert current_mapping[0] is None
+
+    plain_step = backend_utils.make_step(FakeModel(), fn, "jax", "compiled")
+    assert jit_kwargs_seen == [{"donate_argnums": (3,)}, {}]
+    assert plain_step("x2", "c2") == ("out", "x2", "c2")
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax") is None, reason="needs jax")
+def test_make_step_jax_compiled_matches_eager_on_real_model() -> None:
+    import keras
+
+    if keras.config.backend() != "jax":
+        pytest.skip("requires KERAS_BACKEND=jax")
+
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(4,)),
+            keras.layers.Dense(4, use_bias=True),
+            keras.layers.BatchNormalization(),
+        ]
+    )
+    x = keras.ops.convert_to_tensor(
+        np.arange(8, dtype=np.float32).reshape(2, 4)
+    )
+    buf = keras.ops.zeros((2, 4), dtype="float32")
+
+    def fn(inp, state):
+        out = model(inp, training=False)
+        return out, state + out
+
+    eager = backend_utils.make_step(model, fn, "jax", "eager")
+    compiled = backend_utils.make_step(
+        model, fn, "jax", "compiled", donate_argnums=(1,)
+    )
+    eager_y, eager_buf = eager(x, buf)
+    comp_y, comp_buf = compiled(x, keras.ops.zeros((2, 4), dtype="float32"))
+    np.testing.assert_allclose(np.asarray(comp_y), np.asarray(eager_y))
+    np.testing.assert_allclose(np.asarray(comp_buf), np.asarray(eager_buf))
 
 
 class _FakeJaxDevice:

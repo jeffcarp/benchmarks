@@ -1,8 +1,10 @@
 import sys
 import types
 
+import numpy as np
 import pytest
 
+from keras_benchmarks import backend_utils
 from keras_benchmarks.workloads import causal_lm
 
 
@@ -336,3 +338,118 @@ def test_build_prompt_ids_rejects_missing_or_invalid_vocab_size(
     monkeypatch.setitem(sys.modules, "keras", types.ModuleType("keras"))
     with pytest.raises(ValueError, match="vocabulary size"):
         causal_lm.build_prompt_ids(model, batch_size=1, prompt_len=4)
+
+
+def test_make_causal_lm_steps_uses_keyword_index_and_converts_ints(
+    monkeypatch,
+) -> None:
+    class _FakeLogits:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __getitem__(self, key: object) -> tuple[str, object, object]:
+            return ("slice", self.value, key)
+
+    converted: list[tuple[object, object]] = []
+
+    def fake_convert(val, dtype=None):
+        converted.append((val, dtype))
+        return ("tensor", val, dtype)
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        argmax=lambda x, axis=-1: ("argmax", x, axis),
+        cast=lambda x, dtype: ("cast", x, dtype),
+        convert_to_tensor=fake_convert,
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    make_step_calls: list[tuple[str, str, tuple[int, ...]]] = []
+
+    def fake_make_step(model, fn, backend, compile_mode, *, donate_argnums=()):
+        del model
+        make_step_calls.append((backend, compile_mode, donate_argnums))
+        return fn
+
+    monkeypatch.setattr(backend_utils, "make_step", fake_make_step)
+
+    seen_calls: list[tuple[object, object, object]] = []
+
+    class FakeLM:
+        def call_with_cache(self, token_ids, cache, *, cache_update_index):
+            seen_calls.append((token_ids, cache, cache_update_index))
+            return _FakeLogits(token_ids), "h", ("cache", cache_update_index)
+
+    prefill, decode = causal_lm.make_causal_lm_steps(
+        FakeLM(), "tensorflow", "compiled"
+    )
+    assert make_step_calls == [
+        ("tensorflow", "compiled", (1,)),
+        ("tensorflow", "compiled", (1,)),
+    ]
+
+    tok, cache = prefill("prompt", "empty")
+    assert tok[0] == "cast"
+    assert cache == ("cache", 0)
+    assert converted == []
+
+    # Python int and NumPy int are converted to int32 tensors before decode.
+    _, cache2 = decode(tok, cache, 5)
+    assert cache2 == ("cache", ("tensor", 5, "int32"))
+    _, cache3 = decode(tok, cache2, np.int64(6))
+    assert cache3 == ("cache", ("tensor", np.int64(6), "int32"))
+    assert converted == [(5, "int32"), (np.int64(6), "int32")]
+
+    # Already-converted tensor objects are passed through without reconversion.
+    _, cache4 = decode(tok, cache3, "preconverted_tensor")
+    assert cache4 == ("cache", "preconverted_tensor")
+    assert len(converted) == 2
+
+    # Models without a `cache_update_index` param (e.g. RWKV7) fail cleanly.
+    class FakeRWKV7:
+        def call_with_cache(self, token_ids, cache, compute_head=True):
+            return None, None, cache
+
+    rwkv_prefill, _ = causal_lm.make_causal_lm_steps(
+        FakeRWKV7(), "numpy", "eager"
+    )
+    with pytest.raises(TypeError, match="cache_update_index"):
+        rwkv_prefill("prompt", "empty")
+
+
+def test_make_causal_lm_steps_compiled_matches_eager_on_real_model() -> None:
+    keras_hub = pytest.importorskip("keras_hub")
+    import keras
+
+    if keras.config.backend() != "jax":
+        pytest.skip("requires KERAS_BACKEND=jax")
+
+    backbone = keras_hub.models.Gemma3Backbone(
+        vocabulary_size=64,
+        image_size=None,
+        num_layers=1,
+        num_query_heads=2,
+        num_key_value_heads=1,
+        hidden_dim=16,
+        intermediate_dim=32,
+        head_dim=8,
+        layer_types=["sliding_attention"],
+        sliding_window_size=8,
+        dtype="float32",
+    )
+    model = keras_hub.models.Gemma3CausalLM(
+        backbone=backbone, preprocessor=None
+    )
+    prompt = causal_lm.build_prompt_ids(model, batch_size=1, prompt_len=4)
+
+    def _run(mode: str) -> list[int]:
+        prefill, decode = causal_lm.make_causal_lm_steps(model, "jax", mode)
+        cache = causal_lm.allocate_empty_cache(model, 1, 8)
+        tok, cache = prefill(prompt, cache)
+        out = [int(np.asarray(tok)[0, 0])]
+        for pos in (4, 5):
+            tok, cache = decode(tok, cache, pos)
+            out.append(int(np.asarray(tok)[0, 0]))
+        return out
+
+    assert _run("compiled") == _run("eager")

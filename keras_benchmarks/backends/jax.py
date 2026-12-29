@@ -9,7 +9,7 @@ class JaxAdapter(base.BackendAdapter):
     name = "jax"
     distribution_name = "jax"
     supports_compile = True
-    supports_causal_lm_compile = True
+    supports_step_compile = True
     supported_distributions = base.SUPPORTED_DISTRIBUTIONS
 
     @staticmethod
@@ -148,19 +148,19 @@ class JaxAdapter(base.BackendAdapter):
 
         return lambda x: _jax_step(trainable_vars, non_trainable_vars, x)
 
-    def make_compiled_causal_lm_steps(
-        self, model: object
-    ) -> tuple[
-        Callable[[object, object], object],
-        Callable[[object, object, object], object],
-    ]:
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
         import jax
 
         import keras
 
         trainable_vars = [v.value for v in model.trainable_variables]
         non_trainable_vars = [v.value for v in model.non_trainable_variables]
-        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
 
         def _state_mapping(
             t_vars: list[object], nt_vars: list[object]
@@ -169,29 +169,19 @@ class JaxAdapter(base.BackendAdapter):
                 zip(model.non_trainable_variables, nt_vars)
             )
 
-        @jax.jit
-        def _jax_prefill(t_vars, nt_vars, prompt_ids, cache):
+        def _jax_step(t_vars, nt_vars, *args):
             with keras.StatelessScope(
                 state_mapping=_state_mapping(t_vars, nt_vars)
             ):
-                return raw_prefill(prompt_ids, cache)
+                return fn(*args)
 
-        @jax.jit
-        def _jax_decode(t_vars, nt_vars, token_ids, cache, cache_update_index):
-            with keras.StatelessScope(
-                state_mapping=_state_mapping(t_vars, nt_vars)
-            ):
-                return raw_decode(token_ids, cache, cache_update_index)
+        # Two leading arguments (t_vars, nt_vars) are prepended.
+        shifted_donate = tuple(idx + 2 for idx in donate_argnums)
+        if shifted_donate:
+            compiled_step = jax.jit(_jax_step, donate_argnums=shifted_donate)
+        else:
+            compiled_step = jax.jit(_jax_step)
 
-        return (
-            lambda prompt_ids, cache: _jax_prefill(
-                trainable_vars, non_trainable_vars, prompt_ids, cache
-            ),
-            lambda token_ids, cache, cache_update_index: _jax_decode(
-                trainable_vars,
-                non_trainable_vars,
-                token_ids,
-                cache,
-                cache_update_index,
-            ),
+        return lambda *args: compiled_step(
+            trainable_vars, non_trainable_vars, *args
         )

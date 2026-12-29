@@ -2,8 +2,11 @@
 
 import inspect
 import unittest.mock
+from collections.abc import Callable
 
 import numpy as np
+
+from keras_benchmarks import backend_utils
 
 # Vision/audio-only CausalLM classes whose KV caches either include visual
 # tokens or bypass call_with_cache() inside _build_cache().
@@ -202,3 +205,67 @@ def build_prompt_ids(model: object, batch_size: int, prompt_len: int) -> object:
         1, max_token, size=(batch_size, prompt_len), dtype=np.int32
     )
     return keras.ops.convert_to_tensor(tokens, dtype="int32")
+
+
+def make_causal_lm_steps(
+    model: object,
+    backend: str,
+    compile_mode: str,
+) -> tuple[
+    Callable[[object, object], tuple[object, object]],
+    Callable[[object, object, object], tuple[object, object]],
+]:
+    """Build `(prefill_step, decode_step)` for a KerasHub CausalLM.
+
+    On backends that support buffer donation (such as JAX in compiled mode),
+    the input `cache` buffer may be donated; callers must use the returned
+    `next_cache` and not reuse the input `cache`.
+    """
+    # Lazy import: importing keras initializes KERAS_BACKEND.
+    import keras
+
+    ops = keras.ops
+
+    def _raw_prefill(
+        prompt_ids: object, cache: object
+    ) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(
+            prompt_ids, cache, cache_update_index=0
+        )
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    def _raw_decode(
+        token_ids: object,
+        cache: object,
+        cache_update_index: object,
+    ) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(
+            token_ids, cache, cache_update_index=cache_update_index
+        )
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    prefill_step = backend_utils.make_step(
+        model, _raw_prefill, backend, compile_mode, donate_argnums=(1,)
+    )
+    compiled_decode = backend_utils.make_step(
+        model, _raw_decode, backend, compile_mode, donate_argnums=(1,)
+    )
+
+    def _decode_step(
+        token_ids: object,
+        cache: object,
+        cache_update_index: object,
+    ) -> tuple[object, object]:
+        # Convert scalar ints to an int32 tensor so compiled steps (notably
+        # tf.function) do not retrace on every decode step.
+        if type(cache_update_index) is int or isinstance(
+            cache_update_index, np.integer
+        ):
+            cache_update_index = ops.convert_to_tensor(
+                cache_update_index, dtype="int32"
+            )
+        return compiled_decode(token_ids, cache, cache_update_index)
+
+    return prefill_step, _decode_step

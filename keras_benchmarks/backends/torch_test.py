@@ -254,21 +254,7 @@ def test_torch_output_device_does_not_load_keras(monkeypatch) -> None:
     ]
 
 
-def test_make_causal_lm_steps_torch_eager_and_compiled(monkeypatch) -> None:
-    class _FakeLogits:
-        def __init__(self, value: object) -> None:
-            self.value = value
-
-        def __getitem__(self, key: object) -> tuple[str, object, object]:
-            return ("slice", self.value, key)
-
-    fake_keras = types.ModuleType("keras")
-    fake_keras.ops = types.SimpleNamespace(
-        argmax=lambda x, axis=-1: ("argmax", x, axis),
-        cast=lambda x, dtype: ("cast", x, dtype),
-    )
-    monkeypatch.setitem(sys.modules, "keras", fake_keras)
-
+def test_make_step_torch_eager_and_compiled(monkeypatch) -> None:
     no_grad_depth = 0
     torch_compiles = 0
 
@@ -297,23 +283,18 @@ def test_make_causal_lm_steps_torch_eager_and_compiled(monkeypatch) -> None:
     fake_torch.compile = fake_torch_compile
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
-    class FakeLM:
-        def call_with_cache(self, token_ids, cache, idx):
-            assert no_grad_depth > 0
-            return _FakeLogits(token_ids), "h", ("cache", idx)
+    def fn(a, b):
+        assert no_grad_depth > 0
+        return ("torch", a, b)
 
-    prefill_e, decode_e = backend_utils.make_causal_lm_steps(
-        FakeLM(), "torch", "eager"
-    )
+    eager = backend_utils.make_step(object(), fn, "torch", "eager")
     assert torch_compiles == 0
-    assert prefill_e("p", "c")[1] == ("cache", 0)
-    assert decode_e("t", "c", 1)[1] == ("cache", 1)
+    assert eager("p", "c") == ("torch", "p", "c")
     assert no_grad_depth == 0
 
-    prefill_c, decode_c = backend_utils.make_causal_lm_steps(
-        FakeLM(), "torch", "compiled"
+    compiled = backend_utils.make_step(
+        object(), fn, "torch", "compiled", donate_argnums=(1,)
     )
-    assert torch_compiles == 2
-    assert prefill_c("p", "c")[1] == ("cache", 0)
-    assert decode_c("t", "c", 2)[1] == ("cache", 2)
+    assert torch_compiles == 1
+    assert compiled("p", "c") == ("torch", "p", "c")
     assert no_grad_depth == 0

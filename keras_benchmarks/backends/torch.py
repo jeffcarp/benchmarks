@@ -25,7 +25,7 @@ class TorchAdapter(base.BackendAdapter):
     name = "torch"
     distribution_name = "torch"
     supports_compile = True
-    supports_causal_lm_compile = True
+    supports_step_compile = True
 
     @staticmethod
     def _device(output: object = None) -> object:
@@ -129,48 +129,32 @@ class TorchAdapter(base.BackendAdapter):
 
         return _torch_compiled
 
-    def make_eager_causal_lm_steps(
-        self, model: object
-    ) -> tuple[
-        Callable[[object, object], object],
-        Callable[[object, object, object], object],
-    ]:
+    def make_eager_step(
+        self, model: object, fn: Callable[..., object]
+    ) -> Callable[..., object]:
+        del model
         import torch
 
-        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
-
-        def _prefill(prompt_ids: object, cache: object) -> object:
+        def _torch_eager(*args: object) -> object:
             with torch.no_grad():
-                return raw_prefill(prompt_ids, cache)
+                return fn(*args)
 
-        def _decode(
-            token_ids: object, cache: object, cache_update_index: object
-        ) -> object:
-            with torch.no_grad():
-                return raw_decode(token_ids, cache, cache_update_index)
+        return _torch_eager
 
-        return _prefill, _decode
-
-    def make_compiled_causal_lm_steps(
-        self, model: object
-    ) -> tuple[
-        Callable[[object, object], object],
-        Callable[[object, object, object], object],
-    ]:
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        del model, donate_argnums
         import torch
 
-        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
-        compiled_prefill = torch.compile(raw_prefill)
-        compiled_decode = torch.compile(raw_decode)
+        compiled_fn = torch.compile(fn)
 
-        def _prefill(prompt_ids: object, cache: object) -> object:
+        def _torch_compiled(*args: object) -> object:
             with torch.no_grad():
-                return compiled_prefill(prompt_ids, cache)
+                return compiled_fn(*args)
 
-        def _decode(
-            token_ids: object, cache: object, cache_update_index: object
-        ) -> object:
-            with torch.no_grad():
-                return compiled_decode(token_ids, cache, cache_update_index)
-
-        return _prefill, _decode
+        return _torch_compiled

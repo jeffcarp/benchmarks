@@ -194,47 +194,26 @@ def test_make_distribution_reports_a_device_listing_failure(
         backend_utils.make_distribution("jax", "data_parallel")
 
 
-def test_supports_causal_lm_compile() -> None:
+def test_supports_step_compile() -> None:
     for backend in ("jax", "tensorflow", "torch", "mlx"):
-        assert backend_utils.supports_causal_lm_compile(backend) is True
+        assert backend_utils.supports_step_compile(backend) is True
     for backend in ("numpy", "openvino", "paddle", "unknown_be"):
-        assert backend_utils.supports_causal_lm_compile(backend) is False
+        assert backend_utils.supports_step_compile(backend) is False
 
 
-def test_make_causal_lm_steps_rejects_invalid_and_unsupported() -> None:
+def test_make_step_rejects_invalid_and_unsupported() -> None:
     with pytest.raises(ValueError, match="Unsupported compile_mode"):
-        backend_utils.make_causal_lm_steps(object(), "jax", "invalid")
+        backend_utils.make_step(object(), lambda x: x, "jax", "invalid")
 
     for backend in ("numpy", "openvino", "paddle"):
         with pytest.raises(ValueError, match="not supported"):
-            backend_utils.make_causal_lm_steps(object(), backend, "compiled")
+            backend_utils.make_step(object(), lambda x: x, backend, "compiled")
 
 
-def test_make_causal_lm_steps_default_eager(monkeypatch) -> None:
-    class _FakeLogits:
-        def __init__(self, value: object) -> None:
-            self.value = value
+def test_make_step_default_eager() -> None:
+    def fn(a, b):
+        return (a, b)
 
-        def __getitem__(self, key: object) -> tuple[str, object, object]:
-            return ("slice", self.value, key)
-
-    fake_keras = types.ModuleType("keras")
-    fake_keras.ops = types.SimpleNamespace(
-        argmax=lambda x, axis=-1: ("argmax", x, axis),
-        cast=lambda x, dtype: ("cast", x, dtype),
-    )
-    monkeypatch.setitem(sys.modules, "keras", fake_keras)
-
-    class FakeLM:
-        def call_with_cache(self, token_ids, cache, idx):
-            return _FakeLogits(token_ids), "h", ("cache", idx)
-
-    prefill, decode = backend_utils.make_causal_lm_steps(
-        FakeLM(), "numpy", "eager"
-    )
-    tok, cache = prefill("prompt", "empty")
-    assert tok[0] == "cast"
-    assert cache == ("cache", 0)
-    tok2, cache2 = decode(tok, cache, 3)
-    assert tok2[0] == "cast"
-    assert cache2 == ("cache", 3)
+    step = backend_utils.make_step(object(), fn, "numpy", "eager")
+    assert step is fn
+    assert step("x", "y") == ("x", "y")

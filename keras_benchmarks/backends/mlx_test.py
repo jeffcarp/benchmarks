@@ -129,21 +129,7 @@ def test_mlx_launch_starts_each_output(monkeypatch) -> None:
     backend_utils.launch_backend("numpy", "out")
 
 
-def test_make_causal_lm_steps_mlx_compiled(monkeypatch) -> None:
-    class _FakeLogits:
-        def __init__(self, value: object) -> None:
-            self.value = value
-
-        def __getitem__(self, key: object) -> tuple[str, object, object]:
-            return ("slice", self.value, key)
-
-    fake_keras = types.ModuleType("keras")
-    fake_keras.ops = types.SimpleNamespace(
-        argmax=lambda x, axis=-1: ("argmax", x, axis),
-        cast=lambda x, dtype: ("cast", x, dtype),
-    )
-    monkeypatch.setitem(sys.modules, "keras", fake_keras)
-
+def test_make_step_mlx_compiled(monkeypatch) -> None:
     mlx_compiles = 0
     mlx_pkg = types.ModuleType("mlx")
     mlx_core = types.ModuleType("mlx.core")
@@ -158,13 +144,12 @@ def test_make_causal_lm_steps_mlx_compiled(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
     monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
 
-    class FakeLM:
-        def call_with_cache(self, token_ids, cache, idx):
-            return _FakeLogits(token_ids), "h", ("cache", idx)
-
-    prefill, decode = backend_utils.make_causal_lm_steps(
-        FakeLM(), "mlx", "compiled"
+    step = backend_utils.make_step(
+        object(),
+        lambda a, b: ("mlx", a, b),
+        "mlx",
+        "compiled",
+        donate_argnums=(1,),
     )
-    assert mlx_compiles == 2
-    assert prefill("p", "c")[1] == ("cache", 0)
-    assert decode("t", "c", 3)[1] == ("cache", 3)
+    assert mlx_compiles == 1
+    assert step("p", "c") == ("mlx", "p", "c")

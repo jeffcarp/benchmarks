@@ -12,7 +12,7 @@ class MlxAdapter(base.BackendAdapter):
     module_name = "mlx.core"
     plugin_name = "keras-mlx"
     supports_compile = True
-    supports_causal_lm_compile = True
+    supports_step_compile = True
 
     @staticmethod
     def _is_gpu_device(mx: object) -> bool:
@@ -92,13 +92,14 @@ class MlxAdapter(base.BackendAdapter):
 
         return mx.compile(lambda x: model(x, training=False))
 
-    def make_compiled_causal_lm_steps(
-        self, model: object
-    ) -> tuple[
-        Callable[[object, object], object],
-        Callable[[object, object, object], object],
-    ]:
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        del model, donate_argnums
         import mlx.core as mx
 
-        raw_prefill, raw_decode = base._make_raw_causal_lm_steps(model)
-        return mx.compile(raw_prefill), mx.compile(raw_decode)
+        return mx.compile(fn)
