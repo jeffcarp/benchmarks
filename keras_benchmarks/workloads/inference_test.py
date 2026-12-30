@@ -440,17 +440,22 @@ def test_run_inference_restores_the_dtype_policy(
 def test_run_inference_checks_distribution_support_before_the_precision(
     monkeypatch,
 ) -> None:
-    # Keras 3.0 has no `set_dtype_policy`, and no `DeviceMesh.backend_mesh`.
     fake_keras = types.ModuleType("keras")
-    fake_keras.__version__ = "3.0.4"
-    fake_keras.config = types.SimpleNamespace(backend=lambda: "jax")
+    fake_keras.__version__ = "3.10.0"
+    fake_keras.config = types.SimpleNamespace(
+        backend=lambda: "jax",
+        set_dtype_policy=lambda _p: pytest.fail("should check dist first"),
+        dtype_policy=lambda: pytest.fail("should check dist first"),
+    )
     fake_keras.distribution = types.SimpleNamespace(
-        DeviceMesh=type("DeviceMesh", (), {})
+        list_devices=lambda: (_ for _ in ()).throw(
+            RuntimeError("device listing failed")
+        )
     )
     monkeypatch.setitem(sys.modules, "keras", fake_keras)
 
     with pytest.raises(
-        backend_utils.RunConfigError, match="keras 3.10 or newer.*3.0.4"
+        backend_utils.RunConfigError, match="device listing failed"
     ):
         inference.run_inference(distribution="data_parallel")
 

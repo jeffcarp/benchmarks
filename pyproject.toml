@@ -24,7 +24,7 @@ classifiers = [
     "Topic :: Software Development",
 ]
 dependencies = [
-    "keras>=3.0",
+    "keras>=3.10",
 ]
 
 [project.optional-dependencies]

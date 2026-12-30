@@ -158,22 +158,6 @@ def test_check_distribution_rejects_unknown_names() -> None:
         backend_utils.check_distribution("jax", "model_parallel")
 
 
-def test_make_distribution_needs_keras_3_10(monkeypatch) -> None:
-    # Keras 3.9 has no `DeviceMesh.backend_mesh`.
-    fake_keras = types.ModuleType("keras")
-    fake_keras.__version__ = "3.9.2"
-    fake_keras.distribution = types.SimpleNamespace(
-        DeviceMesh=type("DeviceMesh", (), {}),
-        list_devices=lambda: pytest.fail("checked after the version"),
-    )
-    monkeypatch.setitem(sys.modules, "keras", fake_keras)
-
-    with pytest.raises(
-        backend_utils.RunConfigError, match="keras 3.10 or newer.*3.9.2"
-    ):
-        backend_utils.make_distribution("jax", "data_parallel")
-
-
 def test_make_distribution_reports_a_device_listing_failure(
     monkeypatch,
 ) -> None:
@@ -183,7 +167,6 @@ def test_make_distribution_reports_a_device_listing_failure(
     fake_keras = types.ModuleType("keras")
     fake_keras.__version__ = "3.10.0"
     fake_keras.distribution = types.SimpleNamespace(
-        DeviceMesh=type("DeviceMesh", (), {"backend_mesh": None}),
         list_devices=list_devices,
     )
     monkeypatch.setitem(sys.modules, "keras", fake_keras)

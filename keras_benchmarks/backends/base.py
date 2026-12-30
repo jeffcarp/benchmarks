@@ -175,12 +175,6 @@ class BackendAdapter:
         self.check_distribution(distribution)
         import keras
 
-        # Keras 3.10 is the first release with `DeviceMesh.backend_mesh`.
-        if not hasattr(keras.distribution.DeviceMesh, "backend_mesh"):
-            raise RunConfigError(
-                f"distribution='{distribution}' needs keras 3.10 or newer. "
-                f"Found keras {keras.__version__}."
-            )
         try:
             devices = keras.distribution.list_devices()
         except Exception as exc:

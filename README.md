@@ -62,7 +62,7 @@ uv run --no-sync keras-benchmarks \
   --source community
 ```
 
-`num_chips` and `topology` in the result come from the device mesh, so this run reports `4` and `1x4`. Only the JAX backend supports `--distribution` so far, and it needs Keras 3.10 or newer.
+`num_chips` and `topology` in the result come from the device mesh, so this run reports `4` and `1x4`. Only the JAX backend supports `--distribution` so far.
 
 To try it on a machine without several accelerators, give JAX four virtual CPU devices:
 
