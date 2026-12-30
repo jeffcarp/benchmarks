@@ -88,9 +88,9 @@ class MlxAdapter(base.BackendAdapter):
     def make_compiled_inference_step(
         self, model: object
     ) -> Callable[[object], object]:
-        import mlx.core as mx
-
-        return mx.compile(lambda x: model(x, training=False))
+        return self.make_compiled_step(
+            model, lambda x: model(x, training=False)
+        )
 
     def make_compiled_step(
         self,

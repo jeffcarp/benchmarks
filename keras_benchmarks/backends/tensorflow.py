@@ -103,11 +103,8 @@ class TensorFlowAdapter(base.BackendAdapter):
     def make_compiled_inference_step(
         self, model: object
     ) -> Callable[[object], object]:
-        import tensorflow as tf
-
-        return tf.function(
-            lambda x: model(x, training=False),
-            jit_compile=False,
+        return self.make_compiled_step(
+            model, lambda x: model(x, training=False)
         )
 
     def make_compiled_step(

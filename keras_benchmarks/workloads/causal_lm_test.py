@@ -393,17 +393,18 @@ def test_make_causal_lm_steps_uses_keyword_index_and_converts_ints(
     assert cache == ("cache", 0)
     assert converted == []
 
-    # Python int and NumPy int are converted to int32 tensors before decode.
+    # Always convert cache_update_index to an int32 tensor before decode.
     _, cache2 = decode(tok, cache, 5)
     assert cache2 == ("cache", ("tensor", 5, "int32"))
     _, cache3 = decode(tok, cache2, np.int64(6))
     assert cache3 == ("cache", ("tensor", np.int64(6), "int32"))
-    assert converted == [(5, "int32"), (np.int64(6), "int32")]
-
-    # Already-converted tensor objects are passed through without reconversion.
     _, cache4 = decode(tok, cache3, "preconverted_tensor")
-    assert cache4 == ("cache", "preconverted_tensor")
-    assert len(converted) == 2
+    assert cache4 == ("cache", ("tensor", "preconverted_tensor", "int32"))
+    assert converted == [
+        (5, "int32"),
+        (np.int64(6), "int32"),
+        ("preconverted_tensor", "int32"),
+    ]
 
     # Models without a `cache_update_index` param (e.g. RWKV7) fail cleanly.
     class FakeRWKV7:
@@ -440,6 +441,7 @@ def test_make_causal_lm_steps_compiled_matches_eager_on_real_model() -> None:
     model = keras_hub.models.Gemma3CausalLM(
         backbone=backbone, preprocessor=None
     )
+    model.compile(sampler="greedy")
     prompt = causal_lm.build_prompt_ids(model, batch_size=1, prompt_len=4)
 
     def _run(mode: str) -> list[int]:
@@ -452,4 +454,13 @@ def test_make_causal_lm_steps_compiled_matches_eager_on_real_model() -> None:
             out.append(int(np.asarray(tok)[0, 0]))
         return out
 
-    assert _run("compiled") == _run("eager")
+    padded_prompt = keras.ops.pad(prompt, [[0, 0], [0, 3]])
+    padding_mask = keras.ops.convert_to_tensor(
+        [[True, True, True, True, False, False, False]]
+    )
+    generated = model.generate(
+        {"token_ids": padded_prompt, "padding_mask": padding_mask},
+        stop_token_ids=None,
+    )
+    expected = [int(x) for x in np.asarray(generated["token_ids"])[0, 4:]]
+    assert _run("compiled") == _run("eager") == expected

@@ -258,14 +258,11 @@ def make_causal_lm_steps(
         cache: object,
         cache_update_index: object,
     ) -> tuple[object, object]:
-        # Convert scalar ints to an int32 tensor so compiled steps (notably
-        # tf.function) do not retrace on every decode step.
-        if type(cache_update_index) is int or isinstance(
-            cache_update_index, np.integer
-        ):
-            cache_update_index = ops.convert_to_tensor(
-                cache_update_index, dtype="int32"
-            )
+        # Convert to an int32 tensor so compiled steps (notably tf.function)
+        # do not retrace when callers pass Python or NumPy ints.
+        cache_update_index = ops.convert_to_tensor(
+            cache_update_index, dtype="int32"
+        )
         return compiled_decode(token_ids, cache, cache_update_index)
 
     return prefill_step, _decode_step
