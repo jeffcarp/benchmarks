@@ -13,19 +13,22 @@ class TensorFlowAdapter(base.BackendAdapter):
     alternate_distribution_names = (
         "tensorflow-cpu",
         "tensorflow-macos",
+        "tensorflow-tpu",
         "tf-nightly",
     )
 
     @staticmethod
-    def _active_gpu(tf: object) -> tuple[object, str] | None:
+    def _active_device(
+        tf: object, device_type: str
+    ) -> tuple[object, str] | None:
         if hasattr(tf.config, "list_logical_devices"):
-            if not tf.config.list_logical_devices("GPU"):
+            if not tf.config.list_logical_devices(device_type):
                 return None
         if hasattr(tf.config, "get_visible_devices"):
-            gpus = tf.config.get_visible_devices("GPU")
+            devices = tf.config.get_visible_devices(device_type)
         else:
-            gpus = tf.config.list_physical_devices("GPU")
-        if not gpus:
+            devices = tf.config.list_physical_devices(device_type)
+        if not devices:
             return None
 
         index = 0
@@ -35,7 +38,7 @@ class TensorFlowAdapter(base.BackendAdapter):
             if not sep:
                 return None
             dev_type, _, raw_idx = tail.partition(":")
-            if dev_type != "GPU" or not raw_idx.isdigit():
+            if dev_type != device_type or not raw_idx.isdigit():
                 return None
             index = int(raw_idx)
 
@@ -43,11 +46,11 @@ class TensorFlowAdapter(base.BackendAdapter):
             tf.config, "get_logical_device_configuration", None
         )
         logical_start = 0
-        for gpu in gpus:
-            configs = get_logical_cfg(gpu) if get_logical_cfg else None
+        for device in devices:
+            configs = get_logical_cfg(device) if get_logical_cfg else None
             num_logical = len(configs) if configs else 1
             if index < logical_start + num_logical:
-                return gpu, f"GPU:{index}"
+                return device, f"{device_type}:{index}"
             logical_start += num_logical
         return None
 
@@ -55,18 +58,20 @@ class TensorFlowAdapter(base.BackendAdapter):
         try:
             import tensorflow as tf
 
-            active = self._active_gpu(tf)
-            if active is not None:
-                gpu, _ = active
-                device_name = gpu.name
+            for device_type in ("TPU", "GPU"):
+                active = self._active_device(tf, device_type)
+                if active is None:
+                    continue
+                device, _ = active
+                device_name = device.name
                 try:
-                    details = tf.config.experimental.get_device_details(gpu)
+                    details = tf.config.experimental.get_device_details(device)
                     if isinstance(details, dict):
                         device_name = details.get("device_name") or device_name
                 except Exception:
                     pass
                 return {
-                    "accelerator": "GPU",
+                    "accelerator": device_type,
                     "device_name": str(device_name),
                     "num_chips": 1,
                     "topology": "1x1",
@@ -88,8 +93,10 @@ class TensorFlowAdapter(base.BackendAdapter):
         try:
             import tensorflow as tf
 
-            active = self._active_gpu(tf)
-            if active is not None:
+            for device_type in ("TPU", "GPU"):
+                active = self._active_device(tf, device_type)
+                if active is None:
+                    continue
                 _, logical_name = active
                 info = tf.config.experimental.get_memory_info(logical_name)
                 peak = info.get("peak") if isinstance(info, dict) else None
@@ -104,7 +111,12 @@ class TensorFlowAdapter(base.BackendAdapter):
     ) -> Callable[[object], object]:
         import tensorflow as tf
 
+        jit_compile = False
+        try:
+            jit_compile = self._active_device(tf, "TPU") is not None
+        except Exception:
+            pass
         return tf.function(
             lambda x: model(x, training=False),
-            jit_compile=False,
+            jit_compile=jit_compile,
         )

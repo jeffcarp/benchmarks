@@ -76,6 +76,10 @@ def test_tensorflow_version_falls_back_to_other_distributions(
     assert backend_utils.get_backend_version("tensorflow") == "2.16.2"
 
     versions.clear()
+    versions["tensorflow-tpu"] = "2.19.1"
+    assert backend_utils.get_backend_version("tensorflow") == "2.19.1"
+
+    versions.clear()
     fake_tf = types.ModuleType("tensorflow")
     fake_tf.__version__ = "2.20.0"
     monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
@@ -272,3 +276,67 @@ def test_tensorflow_compiled_step_uses_tf_function_without_xla(
     )
     assert tf_function_kwargs == [{"jit_compile": False}]
     assert step("x_in") == ("tf_out", "x_in", False)
+
+
+def test_tensorflow_tpu_metadata_peak_memory_and_xla(monkeypatch) -> None:
+    peak_bytes = int(2.5 * (1024**3))
+    tpu = types.SimpleNamespace(name="/physical_device:TPU:0")
+    tf_function_kwargs: list[dict[str, object]] = []
+    state = {
+        "logical_tpus": [types.SimpleNamespace(name="/device:TPU:0")],
+        "placed_device": "/job:localhost/replica:0/task:0/device:TPU:0",
+    }
+
+    def fake_tf_function(fn, **kwargs):
+        tf_function_kwargs.append(kwargs)
+        return fn
+
+    fake_tf = types.ModuleType("tensorflow")
+    fake_tf.function = fake_tf_function
+    fake_tf.zeros = lambda _shape, dtype="float32": types.SimpleNamespace(
+        device=state["placed_device"], dtype=dtype
+    )
+    fake_tf.config = types.SimpleNamespace(
+        list_physical_devices=lambda kind: [tpu] if kind == "TPU" else [],
+        get_visible_devices=lambda kind: [tpu] if kind == "TPU" else [],
+        list_logical_devices=lambda kind: (
+            state["logical_tpus"] if kind == "TPU" else []
+        ),
+        experimental=types.SimpleNamespace(
+            get_device_details=lambda _dev: {"device_name": "TPU v5 lite"},
+            get_memory_info=lambda dev: (
+                {"peak": peak_bytes} if dev == "TPU:0" else {}
+            ),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+
+    assert backend_utils.get_hardware_metadata("tensorflow") == {
+        "accelerator": "TPU",
+        "device_name": "TPU v5 lite",
+        "num_chips": 1,
+        "topology": "1x1",
+    }
+    assert backend_utils.get_device_peak_memory_gb("tensorflow") == round(
+        peak_bytes / (1024**3), 4
+    )
+
+    class FakeModel:
+        def __call__(self, x, training=False):
+            return ("tf_tpu_out", x, training)
+
+    step = backend_utils.make_inference_step(
+        FakeModel(), "tensorflow", "compiled"
+    )
+    assert tf_function_kwargs == [{"jit_compile": True}]
+    assert step("x_in") == ("tf_tpu_out", "x_in", False)
+
+    # Physical TPU exists, but placement is still on CPU.
+    state["placed_device"] = "/job:localhost/replica:0/task:0/device:CPU:0"
+    assert (
+        backend_utils.get_hardware_metadata("tensorflow")["accelerator"]
+        == "CPU"
+    )
+    assert backend_utils.get_device_peak_memory_gb("tensorflow") is None
+    backend_utils.make_inference_step(FakeModel(), "tensorflow", "compiled")
+    assert tf_function_kwargs[-1] == {"jit_compile": False}
